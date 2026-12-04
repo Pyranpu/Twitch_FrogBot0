@@ -34,6 +34,6 @@ Never cut: validation at trust boundaries, error handling that prevents data los
 ## FrogBot Project Invariants
 
 - Live databases reside only on Oracle Cloud (`/home/opc/data/*.json`). Never overwrite `/home/opc/data/` during deploys or create local `data/` stubs.
-- Preserve `bot_monolith_backup.js` and `modules/item-tracking.js` unless explicitly instructed otherwise.
+- Preserve `modules/item-tracking.js` unless explicitly instructed otherwise.
 - Normalize all Twitch queue, profile, and donator keys to lowercase ASCII `login` (and `id:<userId>` when present), never `display-name`.
 
