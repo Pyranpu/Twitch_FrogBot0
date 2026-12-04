@@ -1,0 +1,11 @@
+.env
+*.key
+*.ppk
+*.ini
+*.log
+node_modules/
+__pycache__/
+data/
+cmd key for server.txt
+deploy.ps1
+.agents/
