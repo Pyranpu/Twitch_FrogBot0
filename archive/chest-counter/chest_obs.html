@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>FrogBot0 Chest Counter (Archived)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
+  <link id="dynamic-google-font" rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&display=swap">
+  <style>
+    body { background-color: rgba(0, 0, 0, 0) !important; margin: 0; overflow: hidden; user-select: none; }
+    @keyframes chestPop {
+      0%   { transform: scale(1); }
+      35%  { transform: scale(1.24); filter: drop-shadow(0 0 20px #a8d64d); }
+      100% { transform: scale(1); filter: drop-shadow(0 0 0px transparent); }
+    }
+    .animate-pop { animation: chestPop 0.45s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards; }
+    @keyframes milestoneGlow {
+      0%, 100% { transform: scale(1); border-color: rgba(31, 41, 55, 0.85); }
+      25%, 75% { transform: scale(1.06); box-shadow: 0 0 45px rgba(250, 204, 21, 0.85); border-color: #facc15; }
+    }
+    .animate-milestone-card { animation: milestoneGlow 3.2s ease-in-out forwards; }
+  </style>
+</head>
+<body class="p-6 flex items-start justify-start">
+  <div id="obs-card" class="relative min-w-[340px] bg-gray-950/85 backdrop-blur-md border-2 border-gray-800 rounded-2xl px-6 py-4 shadow-2xl transition-all duration-300">
+    <div id="milestone-banner" class="hidden absolute -top-4 left-1/2 -translate-x-1/2 bg-gradient-to-r from-amber-400 via-yellow-300 to-lime-400 text-gray-950 font-black text-xs uppercase tracking-widest px-4 py-1 rounded-full shadow-lg whitespace-nowrap">
+      🎉 MILESTONE REACHED! 🎉
+    </div>
+    <div class="flex items-center justify-between space-x-5">
+      <div class="select-none flex items-center justify-center">
+        <img src="https://cdn.discordapp.com/emojis/838815526657589299.webp?size=96&animated=true" alt="Frog Icon" class="w-12 h-12 object-contain">
+      </div>
+      <div class="flex-1 text-right">
+        <div id="chest-label" class="text-[11px] font-bold uppercase tracking-widest mb-0.5" style="color: #a8d64d;">
+          CHESTS OPENED
+        </div>
+        <div id="chest-number" class="font-black leading-none tracking-tight" style="font-size: 54px; color: #ffffff; font-family: 'Orbitron', sans-serif;">
+          0
+        </div>
+      </div>
+    </div>
+    <div class="mt-3 pt-2 border-t border-gray-800/80 flex justify-between items-center text-[11px] font-mono text-gray-300">
+      <span>TODAY: <strong id="daily-display" class="text-white">0</strong></span>
+      <span>LUCK (<span id="odds-display">1/137,500</span>): <strong id="prob-display" style="color: #a8d64d;">0.0000%</strong></span>
+    </div>
+  </div>
+
+  <script>
+    let ODDS = 137500;
+
+    function safeGetStorage(key, fallback) {
+      try {
+        return localStorage.getItem(key) || fallback;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    function safeSetStorage(key, value) {
+      try {
+        localStorage.setItem(key, String(value));
+      } catch (_) {}
+    }
+
+    let totalChests = parseInt(safeGetStorage('frog_total_chests', '0'), 10) || 0;
+    let dailyChests = parseInt(safeGetStorage('frog_daily_chests', '0'), 10) || 0;
+    const savedFont = safeGetStorage('frog_chest_font', 'Orbitron');
+    let lastCelebratedKey = '';
+
+    function renderDisplay(pop = false) {
+      document.getElementById('chest-number').innerText = totalChests.toLocaleString();
+      document.getElementById('daily-display').innerText = dailyChests.toLocaleString();
+      document.getElementById('odds-display').innerText = '1/' + ODDS.toLocaleString();
+      const prob = (1 - Math.pow(1 - (1 / ODDS), totalChests)) * 100;
+      document.getElementById('prob-display').innerText = prob.toFixed(4) + '%';
+
+      safeSetStorage('frog_total_chests', totalChests);
+      safeSetStorage('frog_daily_chests', dailyChests);
+
+      if (pop) {
+        const el = document.getElementById('chest-number');
+        el.classList.remove('animate-pop');
+        void el.offsetWidth;
+        el.classList.add('animate-pop');
+      }
+    }
+
+    function updateFont(fontName) {
+      if (!fontName) return;
+      safeSetStorage('frog_chest_font', fontName);
+      const formatted = fontName.trim().replace(/\s+/g, '+');
+      document.getElementById('dynamic-google-font').href = 'https://fonts.googleapis.com/css2?family=' + encodeURIComponent(formatted).replace(/%2B/g, '+') + ':wght@700;900&display=swap';
+      document.getElementById('chest-number').style.fontFamily = "'" + fontName.replace(/'/g, '') + "', sans-serif";
+    }
+
+    function triggerMilestone(text, isJackpot = false, count = totalChests) {
+      const key = (isJackpot ? 'jackpot:' : 'milestone:') + count;
+      if (lastCelebratedKey === key) return;
+      lastCelebratedKey = key;
+
+      const card = document.getElementById('obs-card');
+      const banner = document.getElementById('milestone-banner');
+      banner.innerText = text;
+      banner.classList.remove('hidden');
+      card.classList.remove('animate-milestone-card');
+      void card.offsetWidth;
+      card.classList.add('animate-milestone-card');
+
+      if (typeof confetti === 'function') {
+        confetti({ particleCount: isJackpot ? 120 : 75, spread: 70, origin: { x: 0.25, y: 0.6 }, colors: ['#a8d64d', '#facc15', '#ffffff'] });
+        setTimeout(() => confetti({ particleCount: isJackpot ? 120 : 75, spread: 70, origin: { x: 0.75, y: 0.6 }, colors: ['#a8d64d', '#facc15', '#ffffff'] }), 250);
+      }
+      setTimeout(() => banner.classList.add('hidden'), isJackpot ? 10000 : 3800);
+    }
+
+    updateFont(savedFont);
+    renderDisplay(false);
+
+    let lastEventTs = 0;
+    let isPolling = false;
+    async function pollLocalState() {
+      if (isPolling) return;
+      isPolling = true;
+      try {
+        const res = await fetch('https://frogbot0.work.gd/api/chests');
+        if (!res.ok) return;
+        const data = await res.json();
+        let oddsChanged = false;
+        if (typeof data.odds === 'number' && data.odds > 0 && data.odds !== ODDS) {
+          ODDS = data.odds;
+          oddsChanged = true;
+        }
+        if (typeof data.count === 'number') {
+          const changed = oddsChanged || data.count !== totalChests || (data.dailyChests || 0) !== dailyChests;
+          const increased = data.count > totalChests;
+          totalChests = data.count;
+          dailyChests = data.dailyChests || 0;
+          if (changed) renderDisplay(increased);
+        }
+        if (data.lastEvent && data.lastEvent.timestamp !== lastEventTs) {
+          if (lastEventTs !== 0) {
+            if (data.lastEvent.type === 'milestone') {
+              triggerMilestone('🎉 ' + totalChests.toLocaleString() + ' CHESTS MILESTONE! 🎉', false, totalChests);
+            } else if (data.lastEvent.type === 'jackpot') {
+              triggerMilestone('🏆 JACKPOT ON CHEST #' + totalChests.toLocaleString() + '! 🏆', true, totalChests);
+            }
+          }
+          lastEventTs = data.lastEvent.timestamp;
+        }
+      } catch (_) {} finally {
+        isPolling = false;
+      }
+    }
+
+    setInterval(pollLocalState, 1000);
+    pollLocalState();
+  </script>
+</body>
+</html>
