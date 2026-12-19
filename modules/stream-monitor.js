@@ -37,6 +37,7 @@ async function monitorStreamStatus() {
         }
 
         if (streamData.length > 0) {
+            const wasLive = Boolean(ctx.state.isStreamLive);
             ctx.state.isStreamLive = true;
             const stream = streamData[0];
             const avatarUrl = ctx.state.cachedBroadcasterProfile?.avatarUrl || 'https://static-cdn.jtvnw.net/user-default-pictures-uv/13e5f928-86d4-469b-ad2d-20d046cda62f-profile_image-300x300.png';
@@ -121,6 +122,9 @@ async function monitorStreamStatus() {
             if (typeof ctx.state.updateScheduleBoard === 'function') {
                 await ctx.state.updateScheduleBoard().catch(() => {});
             }
+            if (typeof ctx.state.onStreamLiveStatusChange === 'function') {
+                await ctx.state.onStreamLiveStatusChange(true, wasLive).catch(() => {});
+            }
         } else {
             const wasLive = Boolean(ctx.state.isStreamLive);
             ctx.state.isStreamLive = false;
@@ -154,6 +158,9 @@ async function monitorStreamStatus() {
             }
             if (typeof ctx.state.updateScheduleBoard === 'function') {
                 await ctx.state.updateScheduleBoard().catch(() => {});
+            }
+            if (typeof ctx.state.onStreamLiveStatusChange === 'function') {
+                await ctx.state.onStreamLiveStatusChange(false, wasLive).catch(() => {});
             }
         }
     } catch (error) {

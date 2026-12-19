@@ -39,6 +39,7 @@ class Chainable {
         return new Proxy(this, {
             get(target, prop, receiver) {
                 if (prop in target) return target[prop];
+                if (prop === 'then') return undefined;
                 if (prop === 'setDescription') return (d) => { target.description = d; return receiver; };
                 if (prop === 'setTitle') return (t) => { target.title = t; return receiver; };
                 return () => receiver;
@@ -1422,5 +1423,74 @@ test('FB-022: blocks prototype-pollution keys and handles malformed borrow rows 
         assert.match(sent[0], /no active or pending items/);
     } finally {
         delete db.borrows.data.items[9999];
+    }
+});
+
+test('Queue Status VC (1567703574518038650) & Stream Live Sync toggle', async () => {
+    assert.equal(constants.QUEUE_STATUS_VC_ID, '1567703574518038650');
+    assert.equal(constants.CHEST_VC_ID, undefined);
+
+    const renamed = [];
+    const mockVc = {
+        id: '1567703574518038650',
+        name: 'Chests Opened: 13,412',
+        setName: async (n) => {
+            mockVc.name = n;
+            renamed.push(n);
+        }
+    };
+    const state = { isStreamLive: false, cachedBroadcasterProfile: { login: 'pyranpu' } };
+    queue.init({
+        client: {
+            isReady: () => true,
+            channels: { fetch: async (id) => (id === '1567703574518038650' ? mockVc : null) }
+        },
+        state
+    });
+
+    const prevOpen = db.queue.data.isOpen;
+    const prevSync = db.queue.data.syncWithStream;
+    const prevList = db.queue.data.list;
+    try {
+        // 1. Closed queue displays obvious CLOSED name
+        db.queue.data.isOpen = false;
+        db.queue.data.syncWithStream = true;
+        db.queue.data.list = [];
+        assert.equal(queue.getQueueStatusVCName(), '🔴 Queue: CLOSED');
+        await queue.updateQueueStatusVC();
+        assert.equal(mockVc.name, '🔴 Queue: CLOSED');
+
+        // 2. Stream going live auto-opens queue when syncWithStream is ON
+        state.isStreamLive = true;
+        await queue.handleStreamLiveStatusChange(true, false);
+        assert.equal(db.queue.data.isOpen, true);
+        db.queue.data.list = [{ username: 'frog1', score: 1 }, { username: 'frog2', score: 1 }];
+        assert.equal(queue.getQueueStatusVCName(), '🟢 Queue: OPEN (2)');
+        await queue.updateQueueStatusVC();
+        assert.equal(mockVc.name, '🟢 Queue: OPEN (2)');
+
+        // 3. Stream going offline auto-closes queue when syncWithStream is ON
+        state.isStreamLive = false;
+        await queue.handleStreamLiveStatusChange(false, true);
+        assert.equal(db.queue.data.isOpen, false);
+
+        // 4. When syncWithStream is OFF (off-stream queuing), offline status does NOT close an open queue
+        db.queue.data.syncWithStream = false;
+        db.queue.data.isOpen = true;
+        await queue.handleStreamLiveStatusChange(false, true);
+        assert.equal(db.queue.data.isOpen, true);
+
+        // 5. Queue board embed shows obvious OPEN/CLOSED title and Stream status
+        const openEmbed = await queue.buildQueueBoardEmbed(null);
+        assert.match(openEmbed.data?.title || openEmbed.title || '', /QUEUE OPEN/);
+        db.queue.data.isOpen = false;
+        const closedEmbed = await queue.buildQueueBoardEmbed(null);
+        assert.match(closedEmbed.data?.title || closedEmbed.title || '', /QUEUE CLOSED/);
+    } finally {
+        queue.clearTimers();
+        db.queue.data.isOpen = prevOpen;
+        db.queue.data.syncWithStream = prevSync;
+        db.queue.data.list = prevList;
+        db.queue.save();
     }
 });

@@ -18,8 +18,18 @@ const utils     = require('../lib/utils');
 let ctx; // { client, state }
 const joiningUsers = new Set();
 
+function clearTimers() {
+    if (queueBoardTimer) { clearTimeout(queueBoardTimer); queueBoardTimer = null; }
+    if (queueVcTimer) { clearTimeout(queueVcTimer); queueVcTimer = null; }
+}
+
 function init(_ctx) {
+    clearTimers();
     ctx = _ctx;
+    if (ctx && ctx.state) {
+        ctx.state.onStreamLiveStatusChange = handleStreamLiveStatusChange;
+        ctx.state.updateQueueStatusVC = updateQueueStatusVC;
+    }
 }
 
 function sendChat(channel, message) {
@@ -75,6 +85,81 @@ async function whisperChat(username, message, fallbackChannel = null) {
 }
 
 let queueBoardTimer = null;
+let queueVcTimer = null;
+let lastVcRenameAt = 0;
+let lastVcOpenState = null;
+const VC_RENAME_COOLDOWN_MS = 5 * 60 * 1000;
+
+function getQueueStatusVCName() {
+    const q = db.queue.data;
+    const count = Array.isArray(q.list) ? q.list.length : 0;
+    if (!q.isOpen) return '🔴 Queue: CLOSED';
+    return `🟢 Queue: OPEN (${count})`;
+}
+
+async function updateQueueStatusVC() {
+    if (!ctx?.client || !constants.QUEUE_STATUS_VC_ID) return false;
+    if (typeof ctx.client.isReady === 'function' && !ctx.client.isReady()) return false;
+    try {
+        const channel = await ctx.client.channels.fetch(constants.QUEUE_STATUS_VC_ID).catch(() => null);
+        if (!channel || typeof channel.setName !== 'function') return false;
+        const newName = getQueueStatusVCName();
+        lastVcOpenState = Boolean(db.queue.data.isOpen);
+        if (channel.name !== newName) {
+            await channel.setName(newName);
+            lastVcRenameAt = Date.now();
+            console.log(`[Discord Queue VC Sync] Channel name updated to: "${newName}"`);
+            return true;
+        }
+    } catch (e) {
+        console.error('⚠️ Queue VC Sync Error:', e.message || e);
+    }
+    return false;
+}
+
+function scheduleQueueStatusVCUpdate({ urgent = false } = {}) {
+    if (!ctx?.client || !constants.QUEUE_STATUS_VC_ID) return;
+    const openChanged = lastVcOpenState !== null && lastVcOpenState !== Boolean(db.queue.data.isOpen);
+    const isUrgent = urgent || openChanged || lastVcRenameAt === 0;
+    const elapsed = Date.now() - lastVcRenameAt;
+    const delayMs = isUrgent ? 1500 : Math.max(1500, VC_RENAME_COOLDOWN_MS - elapsed);
+
+    if (queueVcTimer) clearTimeout(queueVcTimer);
+    queueVcTimer = setTimeout(() => {
+        queueVcTimer = null;
+        updateQueueStatusVC().catch(() => {});
+    }, delayMs);
+    if (typeof queueVcTimer.unref === 'function') queueVcTimer.unref();
+}
+
+async function handleStreamLiveStatusChange(isLive, wasLive) {
+    const q = db.queue.data;
+    const syncEnabled = q.syncWithStream !== false;
+    let stateChanged = false;
+
+    if (syncEnabled) {
+        if (isLive && !wasLive && !q.isOpen) {
+            q.isOpen = true;
+            db.queue.save();
+            stateChanged = true;
+            const room = q.lobbyMode ? 'lobby' : 'queue';
+            const broadcaster = ctx?.state?.cachedBroadcasterProfile;
+            if (broadcaster?.login) {
+                sendChat(`#${broadcaster.login}`, `🚪 Stream is LIVE! The ${room} is now OPEN - type !join ${(!q.lobbyMode && q.itemWarn) ? '[item] ' : ''}to enter.`);
+            }
+            utils.logTwitchAction('🔴 Stream went LIVE: Queue auto-opened (Stream Sync ON).');
+        } else if (!isLive && wasLive && q.isOpen) {
+            q.isOpen = false;
+            db.queue.save();
+            stateChanged = true;
+            utils.logTwitchAction('⚪ Stream went OFFLINE: Queue auto-closed (Stream Sync ON).');
+        }
+    }
+
+    scheduleQueueBoardUpdate(1000);
+    scheduleQueueStatusVCUpdate({ urgent: stateChanged || lastVcRenameAt === 0 });
+    return stateChanged;
+}
 
 async function getVoiceReadyBadge(twitchUsername, guild) {
     const vcId = db.queue.data.lobbyVoiceChannelId;
@@ -92,7 +177,9 @@ async function getVoiceReadyBadge(twitchUsername, guild) {
 async function buildQueueBoardEmbed(guild) {
     const q = db.queue.data;
     const modeLabel = q.lobbyMode ? 'Lobby Mode' : q.randomMode ? 'Random Mode' : q.priorityMode ? 'Priority Mode' : 'Standard Queue';
-    const statusLabel = q.isOpen ? '🟢 OPEN' : '🔴 CLOSED';
+    const isLive = Boolean(ctx?.state?.isStreamLive);
+    const syncEnabled = q.syncWithStream !== false;
+    const streamLabel = `${isLive ? '🔴 LIVE' : '⚪ Off-Stream'} (Sync: ${syncEnabled ? 'ON' : 'OFF'})`;
     const list = q.list || [];
     const lines = [];
     for (let i = 0; i < Math.min(list.length, 20); i++) {
@@ -105,13 +192,19 @@ async function buildQueueBoardEmbed(guild) {
         ? (await Promise.all(q.lastDrawn.map(async name => `${name}${await getVoiceReadyBadge(name, guild)}`))).join('\n')
         : null;
 
+    const emptyText = q.isOpen
+        ? '*Queue is **OPEN** and currently empty. Type `!join` in Twitch chat!*'
+        : '*Queue is currently **CLOSED**.*';
+
     const embed = new EmbedBuilder()
-        .setColor(q.isOpen ? '#a8d64d' : '#e74c3c')
-        .setTitle(`🎮 Live Viewer Queue (${statusLabel})`)
-        .setDescription(lines.length > 0 ? lines.join('\n') : '*The queue is currently empty. Type `!join` in Twitch chat!*')
+        .setColor(q.isOpen ? '#2ecc71' : '#e74c3c')
+        .setTitle(q.isOpen ? '🟢 QUEUE OPEN • Live Viewer Queue' : '🔴 QUEUE CLOSED • Live Viewer Queue')
+        .setDescription(lines.length > 0 ? lines.join('\n') : emptyText)
         .addFields(
-            { name: 'Mode', value: modeLabel, inline: true },
+            { name: 'Status', value: q.isOpen ? '🟢 **OPEN**' : '🔴 **CLOSED**', inline: true },
             { name: 'Waiting', value: `${list.length} player(s)`, inline: true },
+            { name: 'Mode', value: modeLabel, inline: true },
+            { name: 'Stream', value: streamLabel, inline: true },
             ...(q.lobbyVoiceChannelId ? [{ name: 'Lobby Voice', value: `<#${q.lobbyVoiceChannelId}>`, inline: true }] : []),
             ...(lastDrawn ? [{ name: '🎲 Last Drawn / Active Lobby', value: lastDrawn.slice(0, 1024) }] : [])
         )
@@ -171,6 +264,7 @@ function sortQueue() {
     if (db.queue.data.randomMode || db.queue.data.lobbyMode) {
         db.queue.save();
         scheduleQueueBoardUpdate();
+        scheduleQueueStatusVCUpdate();
         return;
     }
 
@@ -191,6 +285,7 @@ function sortQueue() {
     });
     db.queue.save();
     scheduleQueueBoardUpdate();
+    scheduleQueueStatusVCUpdate();
 }
 
 function toggleQueueSetting(setting, actorLabel = 'mod') {
@@ -206,6 +301,15 @@ function toggleQueueSetting(setting, actorLabel = 'mod') {
             : (twitchMsg = `🚪 The ${room()} is now CLOSED.`);
         actionMsg = `Queue ${q.isOpen ? 'opened' : 'closed'} by ${actorLabel}`;
         db.queue.save();
+        scheduleQueueBoardUpdate(1000);
+        scheduleQueueStatusVCUpdate({ urgent: true });
+    } else if (setting === 'streamSync') {
+        q.syncWithStream = !(q.syncWithStream !== false);
+        db.queue.save();
+        scheduleQueueBoardUpdate(1000);
+        scheduleQueueStatusVCUpdate();
+        twitchMsg = `📡 Stream Live Sync is now ${q.syncWithStream ? '🟢 ON (Queue auto-opens/closes with stream)' : '🔴 OFF (Off-stream / manual queuing enabled)'}.`;
+        actionMsg = `Stream Live Sync toggled to ${q.syncWithStream} by ${actorLabel}`;
     } else if (setting === 'priority') {
         q.priorityMode = !q.priorityMode;
         if (q.priorityMode && q.randomMode) q.randomMode = false;
@@ -256,9 +360,11 @@ function buildQueueSettingsPayload() {
     const waitTime = db.queue.data.waitTimePerPerson || 5;
     const pendingCount = Object.values(db.borrows.data.items || {}).filter(i => i.status !== 'returned').length;
     const currentMode = db.queue.data.lobbyMode ? '🎮 Lobby Mode' : (db.queue.data.randomMode ? '🎲 Random Mode' : '⏱️ Position Mode');
+    const syncEnabled = db.queue.data.syncWithStream !== false;
 
-    const embed = new EmbedBuilder().setColor('#a8d64d').setTitle('🛠️ Twitch Queue, Lobby & Match Settings').addFields(
+    const embed = new EmbedBuilder().setColor(db.queue.data.isOpen ? '#2ecc71' : '#e74c3c').setTitle('🛠️ Twitch Queue, Lobby & Match Settings').addFields(
         { name: 'Queue Status', value: db.queue.data.isOpen ? '🟢 OPEN' : '🔴 CLOSED', inline: true },
+        { name: 'Stream Sync (!q stream)', value: syncEnabled ? '🟢 ON (Follows Live)' : '🔴 OFF (Off-Stream OK)', inline: true },
         { name: 'Active Mode', value: currentMode, inline: true },
         { name: 'Priority Toggle (!prio)', value: db.queue.data.priorityMode ? '🟢 ON (Pos + Lobby Tickets)' : '🔴 OFF', inline: true },
         { name: 'Item Warnings (!q warn)', value: db.queue.data.itemWarn ? '🟢 ON' : '🔴 OFF', inline: true },
@@ -267,13 +373,13 @@ function buildQueueSettingsPayload() {
         { name: 'Wait Time Per Person', value: `⏱️ ${waitTime} Minutes`, inline: true },
         { name: 'Users Waiting', value: `${db.queue.data.list.length} people`, inline: true },
         { name: 'Active Tracker Items', value: `${pendingCount} items`, inline: true },
-        { name: 'Whisper: On Join', value: db.queue.data.joinMsg ? '✅ Set' : '❌ Not Set', inline: true },
-        { name: 'Whisper: Chosen', value: db.queue.data.whisperMsg ? '✅ Set' : '❌ Not Set', inline: true },
+        { name: 'Whisper: On Join / Chosen', value: `${db.queue.data.joinMsg ? '✅' : '❌'} / ${db.queue.data.whisperMsg ? '✅' : '❌'}`, inline: true },
         { name: 'Whisper: Next Up / Reject', value: `${db.queue.data.nextUpMsg ? '✅' : '❌'} / ${db.queue.data.rejectMsg ? '✅' : '❌'}`, inline: true }
     ).setTimestamp();
 
     const row1 = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('btn_q_toggle_open').setLabel(db.queue.data.isOpen ? 'Close Queue' : 'Open Queue').setStyle(db.queue.data.isOpen ? ButtonStyle.Danger : ButtonStyle.Success).setEmoji('🚪'),
+        new ButtonBuilder().setCustomId('btn_q_toggle_stream_sync').setLabel(`Stream Sync: ${syncEnabled ? 'ON' : 'OFF'}`).setStyle(syncEnabled ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('📡'),
         new ButtonBuilder().setCustomId('btn_q_toggle_prio').setLabel(`Priority: ${db.queue.data.priorityMode ? 'ON' : 'OFF'}`).setStyle(db.queue.data.priorityMode ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('⭐'),
         new ButtonBuilder().setCustomId('btn_q_toggle_random').setLabel(`Random: ${db.queue.data.randomMode ? 'ON' : 'OFF'}`).setStyle(db.queue.data.randomMode ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('🎲'),
         new ButtonBuilder().setCustomId('btn_q_toggle_lobby').setLabel(`Lobby: ${db.queue.data.lobbyMode ? 'ON' : 'OFF'}`).setStyle(db.queue.data.lobbyMode ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('🎮')
@@ -308,6 +414,8 @@ async function processQueueAFK() {
 
     if (removedUsers.length > 0) {
         db.queue.save();
+        scheduleQueueBoardUpdate();
+        scheduleQueueStatusVCUpdate();
         const sweepMsg = `🧹 **AFK Sweeper:** Auto-removed ${removedUsers.length} inactive user(s) from the queue (${removedUsers.join(', ')}).`;
         utils.logTwitchAction(sweepMsg);
 
@@ -478,6 +586,8 @@ function handleLeave(tags, chatUsername, channel) {
     if (idx === -1) return;
     db.queue.data.list.splice(idx, 1);
     db.queue.save();
+    scheduleQueueBoardUpdate();
+    scheduleQueueStatusVCUpdate();
     sendChat(channel, `👋 @${tags.username} left the ${db.queue.data.lobbyMode ? 'lobby' : 'queue'}.`);
 }
 
@@ -545,6 +655,9 @@ function handleViewQueue(channel) {
 const ACTION_TO_SETTING = {
     open: 'open',
     close: 'open',
+    stream: 'streamSync',
+    streamsync: 'streamSync',
+    livesync: 'streamSync',
     priority: 'priority',
     prio: 'priority',
     random: 'random',
@@ -563,6 +676,8 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
     if (action === 'clear') {
         db.queue.data.list = [];
         db.queue.save();
+        scheduleQueueBoardUpdate();
+        scheduleQueueStatusVCUpdate();
         sendChat(channel, `🗑️ The ${db.queue.data.lobbyMode ? 'lobby' : 'queue'} has been cleared.`);
         return true;
     }
@@ -708,6 +823,8 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
         }
         db.queue.data.list.splice(idx, 1);
         db.queue.save();
+        scheduleQueueBoardUpdate();
+        scheduleQueueStatusVCUpdate();
         sendChat(channel, `✅ @${targetUser} was manually removed from the queue.`);
         return true;
     }
@@ -759,6 +876,7 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
         }
 
         db.queue.save();
+        scheduleQueueBoardUpdate();
         sendChat(channel, `✅ @${targetUser} has been forcibly moved to position #${newPos}.`);
         return true;
     }
@@ -851,6 +969,7 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
         db.queue.data.list = retainedGuaranteed;
         db.queue.save();
         scheduleQueueBoardUpdate();
+        scheduleQueueStatusVCUpdate();
         return true;
     }
 
@@ -906,6 +1025,8 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
         const winner = db.queue.data.list.splice(selectedIndex, 1)[0];
         const winnerName = winner.username.toLowerCase();
         db.queue.save();
+        scheduleQueueBoardUpdate();
+        scheduleQueueStatusVCUpdate();
 
         const owner = channel.replace('#', '').toLowerCase();
         const assignedIds = [];
@@ -953,7 +1074,8 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
 
     if (action === 'settings') {
         const modeStr = db.queue.data.lobbyMode ? 'Lobby' : (db.queue.data.randomMode ? 'Random' : 'Position');
-        sendChat(channel, `🛠️ Settings: Open: ${db.queue.data.isOpen ? '✅' : '❌'} | Mode: ${modeStr} | Priority: ${db.queue.data.priorityMode ? '✅' : '❌'} | Item Warns: ${db.queue.data.itemWarn ? '✅' : '❌'} | Track Items: ${db.queue.data.trackItems ? '✅' : '❌'} | Smart Match: ${db.queue.data.smartMatch ? '✅' : '❌'} | Wait: ${db.queue.data.waitTimePerPerson || 5}m | In Line: ${db.queue.data.list.length}`);
+        const syncEnabled = db.queue.data.syncWithStream !== false;
+        sendChat(channel, `🛠️ Settings: Open: ${db.queue.data.isOpen ? '✅' : '❌'} | Stream Sync: ${syncEnabled ? '✅' : '❌'} | Mode: ${modeStr} | Priority: ${db.queue.data.priorityMode ? '✅' : '❌'} | Item Warns: ${db.queue.data.itemWarn ? '✅' : '❌'} | Track Items: ${db.queue.data.trackItems ? '✅' : '❌'} | Smart Match: ${db.queue.data.smartMatch ? '✅' : '❌'} | Wait: ${db.queue.data.waitTimePerPerson || 5}m | In Line: ${db.queue.data.list.length}`);
         return true;
     }
 
@@ -962,6 +1084,7 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
 
 const BUTTON_TO_SETTING = {
     btn_q_toggle_open: 'open',
+    btn_q_toggle_stream_sync: 'streamSync',
     btn_q_toggle_prio: 'priority',
     btn_q_toggle_random: 'random',
     btn_q_toggle_lobby: 'lobby',
@@ -1082,9 +1205,15 @@ async function handleDiscordInteraction(interaction) {
 
 module.exports = {
     init,
+    clearTimers,
     whisperChat,
     fisherYatesShuffle,
     sortQueue,
+    getQueueStatusVCName,
+    updateQueueStatusVC,
+    scheduleQueueStatusVCUpdate,
+    handleStreamLiveStatusChange,
+    buildQueueBoardEmbed,
     scheduleQueueBoardUpdate,
     processQueueAFK,
     handleJoin,
