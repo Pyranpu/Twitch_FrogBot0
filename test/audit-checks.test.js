@@ -901,3 +901,79 @@ test('twitch-chat (FB-010): !usepass re-resolves queue index post-await and bloc
 
     twitchChat.flushChatStats();
 });
+
+test('web-server & utils (FB-011): Discord OAuth requires single-use CSRF state, prefers verified Twitch, and escapes HTML', async () => {
+    const app = expressApps[expressApps.length - 1];
+    assert.ok(app, 'Expected Express stub from web-server init');
+    const discordCb = app._routes.GET.get('/auth/discord/callback');
+    const twitchCb = app._routes.GET.get('/auth/twitch/callback');
+    assert.ok(discordCb && twitchCb);
+
+    function makeRes() {
+        const out = { statusCode: 200, body: '' };
+        const res = {
+            status(code) { out.statusCode = code; return res; },
+            send(html) { out.body = html; return res; },
+            redirect(u) { out.redirect = u; return res; }
+        };
+        return { res, out };
+    }
+
+    // 1. Missing or invalid state is rejected with 403
+    const badRes = makeRes();
+    await discordCb({ query: { code: 'abc', state: 'forged-state' } }, badRes.res);
+    assert.equal(badRes.out.statusCode, 403);
+    assert.match(badRes.out.body, /Invalid State/);
+
+    // 2. Valid state from getDiscordOAuthUrl() links verified Twitch connection (ignoring verified: false) and is single-use
+    const oauthUrl = utils.getDiscordOAuthUrl();
+    const stateToken = new URL(oauthUrl).searchParams.get('state');
+    assert.ok(stateToken && stateToken.length >= 16);
+
+    axiosMock.postHandler = async () => ({ data: { access_token: 'tok-123' } });
+    axiosMock.getHandler = async (url) => {
+        if (url.endsWith('/users/@me')) return { data: { id: 'disc-fb011' } };
+        if (url.endsWith('/connections')) {
+            return {
+                data: [
+                    { type: 'twitch', id: 'tw-unverified', verified: false },
+                    { type: 'twitch', id: 'tw-verified', verified: true }
+                ]
+            };
+        }
+        return { data: {} };
+    };
+
+    const okRes = makeRes();
+    await discordCb({ query: { code: 'good-code', state: stateToken } }, okRes.res);
+    assert.equal(okRes.out.statusCode, 200);
+    assert.equal(db.userMappings.data['disc-fb011'], 'tw-verified');
+    assert.match(okRes.out.body, /Successfully Linked/);
+
+    // Replay of the same state is rejected
+    const replayRes = makeRes();
+    await discordCb({ query: { code: 'good-code', state: stateToken } }, replayRes.res);
+    assert.equal(replayRes.out.statusCode, 403);
+
+    // 3. HTML response escapes untrusted script tags while keeping safe <b> tags
+    const prevTwitchRedirect = process.env.TWITCH_OAUTH_REDIRECT;
+    const prevSecret = process.env.TWITCH_OAUTH_SECRET;
+    process.env.TWITCH_OAUTH_SECRET = 'sec-fb011';
+    process.env.TWITCH_OAUTH_REDIRECT = '<script>alert(1)</script>';
+    try {
+        const twitchStart = app._routes.GET.get('/auth/twitch');
+        const startRes = makeRes();
+        twitchStart({ query: { key: 'sec-fb011' } }, startRes.res);
+        const tState = new URL(startRes.out.redirect).searchParams.get('state');
+        axiosMock.postHandler = async () => { throw new Error('boom'); };
+        const errRes = makeRes();
+        await twitchCb({ query: { code: 'bad', state: tState } }, errRes.res);
+        assert.ok(!errRes.out.body.includes('<script>alert(1)</script>'), 'Raw script tag must be escaped');
+        assert.ok(errRes.out.body.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    } finally {
+        if (prevTwitchRedirect === undefined) delete process.env.TWITCH_OAUTH_REDIRECT;
+        else process.env.TWITCH_OAUTH_REDIRECT = prevTwitchRedirect;
+        if (prevSecret === undefined) delete process.env.TWITCH_OAUTH_SECRET;
+        else process.env.TWITCH_OAUTH_SECRET = prevSecret;
+    }
+});

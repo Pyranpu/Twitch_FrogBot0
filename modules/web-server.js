@@ -40,12 +40,31 @@ function pruneExpiredStates() {
     }
 }
 
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function formatSafeHtml(value) {
+    return escapeHtml(value)
+        .replace(/&lt;b&gt;/g, '<b>')
+        .replace(/&lt;\/b&gt;/g, '</b>')
+        .replace(/&amp;amp;/g, '&amp;');
+}
+
 function sendHtmlResponse(res, title, message, isSuccess, fixMessage = null) {
     const bgLightBlue = '#b3e5f2'; const accentBlue = '#87bdd8'; const frogGreen = '#a8d64d'; const darkPurple = '#424075'; const heartPink = '#f08198';
     const color = isSuccess ? frogGreen : heartPink; const icon = isSuccess ? '🐸' : '💔';
+    const safeTitle = escapeHtml(title);
+    const safeMessage = formatSafeHtml(message);
+    const safeFixMessage = fixMessage ? formatSafeHtml(fixMessage) : null;
     const swampSvg = encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200"><rect width="200" height="200" fill="${bgLightBlue}" opacity="0.6"/><path d="M 20 50 Q 40 40 60 50 T 100 50" fill="none" stroke="${accentBlue}" stroke-width="2" stroke-linecap="round" opacity="0.5"/><path d="M 120 150 Q 140 140 160 150 T 200 150" fill="none" stroke="${accentBlue}" stroke-width="2" stroke-linecap="round" opacity="0.4"/><path d="M -20 100 Q 0 90 20 100 T 60 100" fill="none" stroke="${accentBlue}" stroke-width="2" stroke-linecap="round" opacity="0.4"/><circle cx="150" cy="40" r="15" fill="none" stroke="${accentBlue}" stroke-width="2" opacity="0.4"/><circle cx="40" cy="160" r="25" fill="none" stroke="${accentBlue}" stroke-width="2" opacity="0.4"/><g transform="translate(40, 130) rotate(-20)"><path d="M 0 0 L 15 -25 A 30 30 0 1 0 25 -15 Z" fill="${frogGreen}" stroke="${darkPurple}" stroke-width="2.5" stroke-linejoin="round" opacity="0.9"/></g><g transform="translate(160, 60) rotate(45)"><path d="M 0 0 L 10 -15 A 20 20 0 1 0 15 -10 Z" fill="#8fba3f" stroke="${darkPurple}" stroke-width="2" stroke-linejoin="round" opacity="0.8"/></g></svg>`.trim().replace(/\s+/g, ' '));
 
-    const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"><title>${title}</title><style>body { margin: 0; padding: 0; background-color: ${bgLightBlue}; color: ${darkPurple}; font-family: 'Courier New', Courier, monospace; display: flex; justify-content: center; align-items: center; min-height: 100vh; font-weight: bold; overflow-x: hidden; } .swamp-bg { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background-image: url("data:image/svg+xml,${swampSvg}"); background-size: 200px 200px; z-index: -2; } @media (min-width: 769px) { .swamp-bg { animation: riverFlow 20s linear infinite; will-change: background-position; transform: translateZ(0); } } @keyframes riverFlow { from { background-position: 0 0; } to { background-position: -200px 200px; } } .container { background-color: white; padding: 40px; border: 6px solid ${darkPurple}; border-radius: 16px; box-shadow: 8px 8px 0px ${accentBlue}; text-align: center; max-width: 450px; width: 85%; margin: 20px; z-index: 10; position: relative; } h1 { color: ${darkPurple}; margin-top: 0; font-size: 28px; text-transform: uppercase; letter-spacing: 2px; text-shadow: 2px 2px 0px ${color}; } p { font-size: 18px; line-height: 1.6; margin-bottom: 0; color: ${darkPurple}; } .icon { font-size: 60px; margin-bottom: 15px; display: inline-block; } b { color: ${darkPurple}; background-color: ${color}; padding: 2px 6px; border-radius: 4px; border: 2px solid ${darkPurple}; } .fix-box { background-color: #fce4e8; border: 3px dashed ${heartPink}; border-radius: 8px; padding: 15px; margin-top: 25px; text-align: left; } .fix-box h3 { margin-top: 0; margin-bottom: 10px; font-size: 18px; text-shadow: none; }</style></head><body><div class="swamp-bg"></div><div class="container"><div class="icon">${icon}</div><h1>${title}</h1><p>${message}</p>${!isSuccess && fixMessage ? `<div class="fix-box"><h3>🛠️ How to Fix It</h3><p>${fixMessage}</p></div>` : ''}</div></body></html>`;
+    const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"><title>${safeTitle}</title><style>body { margin: 0; padding: 0; background-color: ${bgLightBlue}; color: ${darkPurple}; font-family: 'Courier New', Courier, monospace; display: flex; justify-content: center; align-items: center; min-height: 100vh; font-weight: bold; overflow-x: hidden; } .swamp-bg { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background-image: url("data:image/svg+xml,${swampSvg}"); background-size: 200px 200px; z-index: -2; } @media (min-width: 769px) { .swamp-bg { animation: riverFlow 20s linear infinite; will-change: background-position; transform: translateZ(0); } } @keyframes riverFlow { from { background-position: 0 0; } to { background-position: -200px 200px; } } .container { background-color: white; padding: 40px; border: 6px solid ${darkPurple}; border-radius: 16px; box-shadow: 8px 8px 0px ${accentBlue}; text-align: center; max-width: 450px; width: 85%; margin: 20px; z-index: 10; position: relative; } h1 { color: ${darkPurple}; margin-top: 0; font-size: 28px; text-transform: uppercase; letter-spacing: 2px; text-shadow: 2px 2px 0px ${color}; } p { font-size: 18px; line-height: 1.6; margin-bottom: 0; color: ${darkPurple}; } .icon { font-size: 60px; margin-bottom: 15px; display: inline-block; } b { color: ${darkPurple}; background-color: ${color}; padding: 2px 6px; border-radius: 4px; border: 2px solid ${darkPurple}; } .fix-box { background-color: #fce4e8; border: 3px dashed ${heartPink}; border-radius: 8px; padding: 15px; margin-top: 25px; text-align: left; } .fix-box h3 { margin-top: 0; margin-bottom: 10px; font-size: 18px; text-shadow: none; }</style></head><body><div class="swamp-bg"></div><div class="container"><div class="icon">${icon}</div><h1>${safeTitle}</h1><p>${safeMessage}</p>${!isSuccess && safeFixMessage ? `<div class="fix-box"><h3>🛠️ How to Fix It</h3><p>${safeFixMessage}</p></div>` : ''}</div></body></html>`;
     res.send(html);
 }
 
@@ -58,7 +77,11 @@ function init(ctx, callbacks = null) {
 
     app.get('/auth/discord/callback', async (req, res) => {
         const code = req.query.code;
-        if (!code) return sendHtmlResponse(res, 'Missing Code', 'No authorization code was provided.', false);
+        const state = req.query.state;
+        if (!code) return sendHtmlResponse(res.status(400), 'Missing Code', 'No authorization code was provided.', false);
+        if (!utils.consumeDiscordOAuthState(state)) {
+            return sendHtmlResponse(res.status(403), 'Invalid State', 'OAuth state is missing, expired, or already used. Please run /link or click Sync Roles again.', false);
+        }
 
         try {
             const tokenResponse = await axios.post('https://discord.com/api/oauth2/token', new URLSearchParams({
@@ -73,7 +96,10 @@ function init(ctx, callbacks = null) {
             const userResponse = await axios.get('https://discord.com/api/users/@me', { headers: { Authorization: `Bearer ${accessToken}` } });
             const discordId = userResponse.data.id;
             const connectionsResponse = await axios.get('https://discord.com/api/users/@me/connections', { headers: { Authorization: `Bearer ${accessToken}` } });
-            const twitchConnection = connectionsResponse.data.find(c => c.type === 'twitch');
+            const connections = Array.isArray(connectionsResponse.data) ? connectionsResponse.data : [];
+            const twitchConnection =
+                connections.find(c => c.type === 'twitch' && c.verified === true) ||
+                connections.find(c => c.type === 'twitch' && c.verified !== false);
 
             if (!twitchConnection) {
                 await utils.logToDiscord(`⚠️ **Link Attempt:** <@${discordId}> tried to link their account, but no Twitch connection was found on their Discord profile.`);
