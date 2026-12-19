@@ -1700,3 +1700,95 @@ test('Community Game Poll enforces 5-game cap, 1 submission per user, live vote 
         db.gamePoll.save();
     }
 });
+
+test('Game Poll auto-syncs Variety Twitch Schedule/Channel title and auto-resets when a Variety stream ends', async () => {
+    const origGet = api.helixGet;
+    const origPatch = api.helixPatch;
+    const origBroadcaster = process.env.TWITCH_BROADCASTER_ID;
+    const prevGames = db.gamePoll.data.games;
+    const prevApplied = db.gamePoll.data.lastAppliedGame;
+    const prevChan = db.gamePoll.data.channelId;
+
+    const patchCalls = [];
+    const announced = [];
+    let syncCalled = 0;
+
+    process.env.TWITCH_BROADCASTER_ID = 'b-123';
+    api.helixGet = async (endpoint) => {
+        if (endpoint === 'games') return { data: { data: [{ id: '490744', name: 'Stardew Valley' }] } };
+        if (endpoint === 'schedule') {
+            return {
+                data: {
+                    data: {
+                        segments: [
+                            { id: 'seg-var-1', title: 'Variety Chill Game Stream -> Check in Discord', start_time: new Date(Date.now() + 3600000).toISOString() }
+                        ]
+                    }
+                }
+            };
+        }
+        return { data: { data: [] } };
+    };
+    api.helixPatch = async (endpoint, data, params) => {
+        patchCalls.push({ endpoint, data, params });
+        return { data: {} };
+    };
+
+    try {
+        const mockClient = {
+            channels: {
+                fetch: async () => ({
+                    send: async (msg) => { announced.push(msg); },
+                    messages: { fetch: async () => null }
+                })
+            }
+        };
+        gamePoll.init({ client: mockClient, state: { cachedBroadcasterProfile: { login: 'pyranpu' } } }, {
+            scheduleSync: { autoSyncSchedule: async () => { syncCalled++; } }
+        });
+
+        db.gamePoll.data.channelId = 'ch-sched';
+        db.gamePoll.data.lastAppliedGame = null;
+        db.gamePoll.data.games = [
+            { id: '1', title: 'Stardew Valley', votes: ['u1', 'u2'] },
+            { id: '2', title: 'Minecraft', votes: ['u3'] }
+        ];
+
+        // 1. Applying winner updates both Twitch Schedule segment and live Channel title/category
+        const res = await gamePoll.syncWinnerToTwitch({ updateLive: true, force: true });
+        assert.equal(res.ok, true);
+        assert.equal(res.scheduleUpdated, true);
+        assert.equal(res.channelUpdated, true);
+        assert.equal(db.gamePoll.data.lastAppliedGame, 'Stardew Valley');
+        assert.equal(patchCalls.length, 2);
+        assert.equal(patchCalls[0].endpoint, 'schedule/segment');
+        assert.equal(patchCalls[0].data.title, 'Variety Chill Game Stream: Stardew Valley');
+        assert.equal(patchCalls[0].data.category_id, '490744');
+        assert.equal(patchCalls[1].endpoint, 'channels');
+        assert.equal(patchCalls[1].data.game_id, '490744');
+        assert.equal(syncCalled, 1);
+
+        // 2. Non-variety stream ending must NOT reset the poll
+        const nonVar = await gamePoll.handleStreamEnded('Ranked Valorant Grind', 'Valorant');
+        assert.equal(nonVar.reset, false);
+        assert.equal(db.gamePoll.data.games.length, 2);
+
+        // 3. Variety stream ending immediately resets poll, resets Twitch Schedule title, and notifies channel
+        const varEnd = await gamePoll.handleStreamEnded('Variety Chill Game Stream: Stardew Valley', 'Stardew Valley');
+        assert.equal(varEnd.reset, true);
+        assert.equal(varEnd.scheduleReset, true);
+        assert.equal(db.gamePoll.data.games.length, 0);
+        assert.equal(db.gamePoll.data.lastAppliedGame, null);
+        assert.equal(announced.length, 1);
+        assert.equal(patchCalls[2].endpoint, 'schedule/segment');
+        assert.equal(patchCalls[2].data.title, gamePoll.VARIETY_DEFAULT_TITLE);
+    } finally {
+        api.helixGet = origGet;
+        api.helixPatch = origPatch;
+        process.env.TWITCH_BROADCASTER_ID = origBroadcaster;
+        db.gamePoll.data.games = prevGames;
+        db.gamePoll.data.lastAppliedGame = prevApplied;
+        db.gamePoll.data.channelId = prevChan;
+        db.gamePoll.save();
+    }
+});

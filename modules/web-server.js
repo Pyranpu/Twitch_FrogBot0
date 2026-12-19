@@ -161,7 +161,9 @@ function init(ctx, callbacks = null) {
             'channel:read:subscriptions',
             'channel:read:vips',
             'moderation:read',
-            'bits:read'
+            'bits:read',
+            'channel:manage:broadcast',
+            'channel:manage:schedule'
         ].join(' ');
 
         const authUrl = `https://id.twitch.tv/oauth2/authorize?client_id=${process.env.TWITCH_CLIENT_ID}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(scopes)}&state=${state}`;

@@ -11,16 +11,23 @@ const {
     MessageFlags
 } = require('discord.js');
 const db        = require('../lib/db');
+const api       = require('../lib/twitch-api');
 const constants = require('../lib/constants');
 const utils     = require('../lib/utils');
 
 const MAX_POLL_GAMES = 5;
 const NUMBER_EMOJIS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
+const VARIETY_DEFAULT_TITLE = 'Variety Chill Game Stream -> Check in Discord to vote & see what we are playing!';
 
-let ctx; // { client, state }
+let ctx;  // { client, state }
+let deps = {}; // { scheduleSync }
 
-function init(_ctx) {
+function init(_ctx, _deps = {}) {
     ctx = _ctx;
+    deps = _deps || {};
+    if (ctx?.state) {
+        ctx.state.onStreamEnded = handleStreamEnded;
+    }
 }
 
 function isPollMod(interaction) {
@@ -35,14 +42,191 @@ function makeProgressBar(votes, totalVotes, width = 10) {
     return '🟩'.repeat(Math.min(width, filled)) + '⬛'.repeat(Math.max(0, width - filled));
 }
 
+function getLeadingGame(games = []) {
+    let leader = null;
+    let bestVotes = 0;
+    for (const g of games) {
+        const count = Array.isArray(g.votes) ? g.votes.length : 0;
+        if (count > bestVotes) {
+            bestVotes = count;
+            leader = g;
+        }
+    }
+    return leader;
+}
+
+function buildVarietyStreamTitle(gameTitle) {
+    return `Variety Chill Game Stream: ${gameTitle}`.slice(0, 140);
+}
+
+async function lookupTwitchGame(gameTitle) {
+    if (!gameTitle || typeof api.helixGet !== 'function') return null;
+    try {
+        const exact = await api.helixGet('games', { name: gameTitle });
+        const hit = exact.data?.data?.[0];
+        if (hit?.id) return { id: hit.id, name: hit.name };
+    } catch (_) {}
+    try {
+        const search = await api.helixGet('search/categories', { query: gameTitle, first: 1 });
+        const hit = search.data?.data?.[0];
+        if (hit?.id) return { id: hit.id, name: hit.name };
+    } catch (_) {}
+    return null;
+}
+
+async function findNextVarietySegment() {
+    const broadcasterId = process.env.TWITCH_BROADCASTER_ID;
+    if (!broadcasterId || typeof api.helixGet !== 'function') return null;
+    const res = await api.helixGet('schedule', { broadcaster_id: broadcasterId, first: 15 });
+    const segments = res.data?.data?.segments || [];
+    const now = Date.now();
+    const upcoming = segments.filter(s => {
+        if (!s || s.canceled_until || s.is_canceled || !s.start_time) return false;
+        const endTs = s.end_time ? new Date(s.end_time).getTime() : new Date(s.start_time).getTime() + 2 * 60 * 60 * 1000;
+        return endTs > now;
+    });
+    if (upcoming.length === 0) return null;
+    return upcoming.find(s => /variety/i.test(s.title || '')) || upcoming[0];
+}
+
+async function syncWinnerToTwitch({ updateLive = false, force = false } = {}) {
+    const games = Array.isArray(db.gamePoll.data.games) ? db.gamePoll.data.games : [];
+    const leader = getLeadingGame(games);
+    if (!leader) return { ok: false, reason: 'No votes have been cast yet.' };
+
+    const broadcasterId = process.env.TWITCH_BROADCASTER_ID;
+    if (!broadcasterId || typeof api.helixPatch !== 'function') {
+        return { ok: false, reason: 'Twitch broadcaster ID or API is not configured.' };
+    }
+
+    if (!force && !updateLive && db.gamePoll.data.lastAppliedGame === leader.title) {
+        return { ok: true, skipped: true, game: leader.title };
+    }
+
+    const newTitle = buildVarietyStreamTitle(leader.title);
+    const twitchGame = await lookupTwitchGame(leader.title);
+    const results = {
+        ok: false,
+        game: leader.title,
+        twitchCategory: twitchGame?.name || null,
+        scheduleUpdated: false,
+        channelUpdated: false,
+        missingScopes: false,
+        errors: []
+    };
+
+    // 1. Update next upcoming Variety Twitch Schedule segment
+    try {
+        const segment = await findNextVarietySegment();
+        if (segment?.id) {
+            const payload = { title: newTitle };
+            if (twitchGame?.id) payload.category_id = twitchGame.id;
+            await api.helixPatch('schedule/segment', payload, {
+                broadcaster_id: broadcasterId,
+                id: segment.id
+            });
+            results.scheduleUpdated = true;
+        }
+    } catch (err) {
+        const status = err.response?.status;
+        if (status === 401 || status === 403) results.missingScopes = true;
+        results.errors.push(`Schedule: ${utils.explainTwitchError(err)}`);
+    }
+
+    // 2. Optionally update live/channel broadcast title + game category
+    if (updateLive) {
+        try {
+            const payload = { title: newTitle };
+            if (twitchGame?.id) payload.game_id = twitchGame.id;
+            await api.helixPatch('channels', payload, { broadcaster_id: broadcasterId });
+            results.channelUpdated = true;
+        } catch (err) {
+            const status = err.response?.status;
+            if (status === 401 || status === 403) results.missingScopes = true;
+            results.errors.push(`Channel: ${utils.explainTwitchError(err)}`);
+        }
+    }
+
+    results.ok = results.scheduleUpdated || results.channelUpdated;
+    if (results.ok) {
+        db.gamePoll.data.lastAppliedGame = leader.title;
+        db.gamePoll.save();
+        if (deps.scheduleSync?.autoSyncSchedule) {
+            await deps.scheduleSync.autoSyncSchedule().catch(() => {});
+        }
+        await refreshGamePollMessage();
+    }
+    return results;
+}
+
+async function resetVarietyScheduleTitle() {
+    const broadcasterId = process.env.TWITCH_BROADCASTER_ID;
+    if (!broadcasterId || typeof api.helixPatch !== 'function') return false;
+    try {
+        const segment = await findNextVarietySegment();
+        if (!segment?.id) return false;
+        await api.helixPatch('schedule/segment', { title: VARIETY_DEFAULT_TITLE }, {
+            broadcaster_id: broadcasterId,
+            id: segment.id
+        });
+        if (deps.scheduleSync?.autoSyncSchedule) {
+            await deps.scheduleSync.autoSyncSchedule().catch(() => {});
+        }
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function handleStreamEnded(endedTitle = '', endedGame = '') {
+    const titleStr = String(endedTitle || '');
+    const gameStr = String(endedGame || '');
+    const lastApplied = String(db.gamePoll.data.lastAppliedGame || '');
+
+    const isVarietyStream = /variety/i.test(titleStr)
+        || (lastApplied && (
+            titleStr.toLowerCase().includes(lastApplied.toLowerCase())
+            || gameStr.toLowerCase() === lastApplied.toLowerCase()
+        ));
+
+    if (!isVarietyStream) return { reset: false, reason: 'Not a variety stream' };
+
+    const hadGames = Array.isArray(db.gamePoll.data.games) && db.gamePoll.data.games.length > 0;
+    db.gamePoll.data.games = [];
+    db.gamePoll.data.lastAppliedGame = null;
+    db.gamePoll.data.lastStreamEndedAt = Date.now();
+    db.gamePoll.save();
+
+    await refreshGamePollMessage();
+    const scheduleReset = await resetVarietyScheduleTitle();
+
+    // Notify in the poll channel so viewers know voting for the next variety stream is open
+    const channelId = db.gamePoll.data.channelId;
+    if (channelId && ctx?.client?.channels?.fetch) {
+        try {
+            const ch = await ctx.client.channels.fetch(channelId).catch(() => null);
+            if (ch) {
+                await ch.send('🎮 That Variety stream just wrapped up! The **Community Game Poll** above has been reset and is now open for the next stream - click **Submit a Game** to pitch an idea (up to 5 games) and vote!').catch(() => {});
+            }
+        } catch (_) {}
+    }
+
+    await utils.logToDiscord(`🔄 **Variety Stream Ended:** Auto-reset the Community Game Poll for the next stream${hadGames ? ' (cleared previous entries)' : ''}${scheduleReset ? ' and reset the next Twitch Schedule title' : ''}.`);
+    return { reset: true, scheduleReset };
+}
+
 function buildGamePollPayload() {
     const games = Array.isArray(db.gamePoll.data.games) ? db.gamePoll.data.games.slice(0, MAX_POLL_GAMES) : [];
     const totalVotes = games.reduce((sum, g) => sum + (Array.isArray(g.votes) ? g.votes.length : 0), 0);
+    const leader = getLeadingGame(games);
     const profile = ctx?.state?.cachedBroadcasterProfile || {};
     const displayName = profile.displayName || profile.login || 'Pyranpu';
     const streamUrl = profile.login ? `https://twitch.tv/${profile.login}` : undefined;
 
     const header = `Submit a game idea for upcoming Variety Chill Game Streams, then vote on what we should play next! Up to **${MAX_POLL_GAMES} games** per poll (**1 submission per person**).`;
+    const leaderLine = leader
+        ? `\n🏆 **Currently Leading:** **${leader.title}**${db.gamePoll.data.lastAppliedGame === leader.title ? ' *(Synced to Twitch Schedule)*' : ''}`
+        : '';
 
     const body = games.length > 0
         ? games.map((g, idx) => {
@@ -59,8 +243,8 @@ function buildGamePollPayload() {
         .setColor('#a8d64d')
         .setAuthor({ name: `${displayName} • Community Game Poll`, iconURL: profile.avatarUrl || undefined, url: streamUrl })
         .setTitle('🎮 Vote on the Next Stream Game!')
-        .setDescription(`${header}\n\n${body}`)
-        .setFooter({ text: `${games.length}/${MAX_POLL_GAMES} games submitted • ${totalVotes} total vote(s) • Click a button to vote or switch` })
+        .setDescription(`${header}${leaderLine}\n\n${body}`)
+        .setFooter({ text: `${games.length}/${MAX_POLL_GAMES} games submitted • ${totalVotes} total vote(s) • Auto-resets after each Variety stream` })
         .setTimestamp();
 
     const components = [];
@@ -87,6 +271,12 @@ function buildGamePollPayload() {
             .setEmoji('💡')
             .setStyle(ButtonStyle.Success)
             .setDisabled(games.length >= MAX_POLL_GAMES),
+        new ButtonBuilder()
+            .setCustomId('btn_gamepoll_apply')
+            .setLabel('Apply Winner to Twitch')
+            .setEmoji('🏆')
+            .setStyle(ButtonStyle.Primary)
+            .setDisabled(!leader),
         new ButtonBuilder()
             .setCustomId('btn_gamepoll_reset')
             .setLabel('Reset Poll (Mod)')
@@ -158,14 +348,37 @@ async function handleButton(interaction) {
         return true;
     }
 
+    if (id === 'btn_gamepoll_apply') {
+        if (!isPollMod(interaction)) {
+            await interaction.reply({ content: '❌ Only Moderators and Administrators can push the poll winner to Twitch.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const res = await syncWinnerToTwitch({ updateLive: true, force: true });
+        if (res.ok) {
+            const parts = [];
+            if (res.scheduleUpdated) parts.push('next Twitch Schedule segment');
+            if (res.channelUpdated) parts.push('Twitch channel title/category');
+            const catText = res.twitchCategory ? ` (Category: **${res.twitchCategory}**)` : '';
+            await interaction.editReply(`🏆 Applied **${res.game}**${catText} to ${parts.join(' and ')}!`);
+        } else if (res.missingScopes) {
+            await interaction.editReply('❌ Missing Twitch write scopes (`channel:manage:broadcast` / `channel:manage:schedule`). Visit your `/auth/twitch?key=...` link once to re-authorize your broadcaster token, then try again!');
+        } else {
+            await interaction.editReply(`❌ Could not update Twitch: ${res.reason || res.errors?.join(' | ') || 'Unknown error'}`);
+        }
+        return true;
+    }
+
     if (id === 'btn_gamepoll_reset') {
         if (!isPollMod(interaction)) {
             await interaction.reply({ content: '❌ Only Moderators and Administrators can reset the game poll.', flags: MessageFlags.Ephemeral });
             return true;
         }
         db.gamePoll.data.games = [];
+        db.gamePoll.data.lastAppliedGame = null;
         db.gamePoll.save();
         await interaction.update(buildGamePollPayload());
+        resetVarietyScheduleTitle().catch(() => {});
         await utils.logToDiscord(`🔄 **Game Poll Reset:** <@${interaction.user.id}> cleared the community game poll.`);
         return true;
     }
@@ -196,6 +409,11 @@ async function handleButton(interaction) {
 
         db.gamePoll.save();
         await interaction.update(buildGamePollPayload());
+
+        // Auto-sync leading game to next upcoming Variety Twitch Schedule segment in background
+        if (db.gamePoll.data.activeTitleSync !== false) {
+            syncWinnerToTwitch({ updateLive: false }).catch(() => {});
+        }
         return true;
     }
 
@@ -261,6 +479,27 @@ async function handleSlashCommand(interaction) {
         return true;
     }
 
+    if (interaction.commandName === 'game-poll-apply') {
+        if (!isPollMod(interaction)) {
+            await interaction.reply({ content: '❌ You must be an Administrator or Moderator.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const res = await syncWinnerToTwitch({ updateLive: true, force: true });
+        if (res.ok) {
+            const parts = [];
+            if (res.scheduleUpdated) parts.push('next Twitch Schedule segment');
+            if (res.channelUpdated) parts.push('Twitch channel title/category');
+            const catText = res.twitchCategory ? ` (Category: **${res.twitchCategory}**)` : '';
+            await interaction.editReply(`🏆 Applied **${res.game}**${catText} to ${parts.join(' and ')}!`);
+        } else if (res.missingScopes) {
+            await interaction.editReply('❌ Missing Twitch write scopes (`channel:manage:broadcast` / `channel:manage:schedule`). Visit your `/auth/twitch?key=...` link once to re-authorize your broadcaster token, then try again!');
+        } else {
+            await interaction.editReply(`❌ Could not update Twitch: ${res.reason || res.errors?.join(' | ') || 'Unknown error'}`);
+        }
+        return true;
+    }
+
     if (interaction.commandName === 'game-poll-remove') {
         if (!isPollMod(interaction)) {
             await interaction.reply({ content: '❌ You must be an Administrator or Moderator.', flags: MessageFlags.Ephemeral });
@@ -286,8 +525,10 @@ async function handleSlashCommand(interaction) {
             return true;
         }
         db.gamePoll.data.games = [];
+        db.gamePoll.data.lastAppliedGame = null;
         db.gamePoll.save();
         await refreshGamePollMessage();
+        resetVarietyScheduleTitle().catch(() => {});
         await interaction.reply({ content: '🔄 Community Game Poll cleared and ready for 5 new game submissions!', flags: MessageFlags.Ephemeral });
         return true;
     }
@@ -297,7 +538,12 @@ async function handleSlashCommand(interaction) {
 
 module.exports = {
     MAX_POLL_GAMES,
+    VARIETY_DEFAULT_TITLE,
     init,
+    getLeadingGame,
+    buildVarietyStreamTitle,
+    syncWinnerToTwitch,
+    handleStreamEnded,
     buildGamePollPayload,
     refreshGamePollMessage,
     handleButton,

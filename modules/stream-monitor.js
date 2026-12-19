@@ -57,6 +57,8 @@ async function monitorStreamStatus() {
 
             const safeTitle = (liveTitle || 'Untitled Stream').trim() || 'Untitled Stream';
             const safeGame = (liveGame || 'Just Chatting').trim() || 'Just Chatting';
+            ctx.state.lastLiveTitle = safeTitle;
+            ctx.state.lastLiveGame = safeGame;
             const liveEmbed = new EmbedBuilder()
                 .setColor('#a8d64d')
                 .setAuthor({ name: `${stream.user_name} is LIVE on Twitch!`, iconURL: avatarUrl, url: streamUrl })
@@ -161,6 +163,9 @@ async function monitorStreamStatus() {
             }
             if (typeof ctx.state.onStreamLiveStatusChange === 'function') {
                 await ctx.state.onStreamLiveStatusChange(false, wasLive).catch(() => {});
+            }
+            if (wasLive && typeof ctx.state.onStreamEnded === 'function') {
+                await ctx.state.onStreamEnded(ctx.state.lastLiveTitle || '', ctx.state.lastLiveGame || '').catch(() => {});
             }
         }
     } catch (error) {
