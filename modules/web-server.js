@@ -90,12 +90,12 @@ function init(ctx, callbacks = null) {
                 grant_type: 'authorization_code',
                 code: code,
                 redirect_uri: process.env.DISCORD_OAUTH_REDIRECT
-            }).toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+            }).toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 15000 });
 
             const accessToken = tokenResponse.data.access_token;
-            const userResponse = await axios.get('https://discord.com/api/users/@me', { headers: { Authorization: `Bearer ${accessToken}` } });
+            const userResponse = await axios.get('https://discord.com/api/users/@me', { headers: { Authorization: `Bearer ${accessToken}` }, timeout: 15000 });
             const discordId = userResponse.data.id;
-            const connectionsResponse = await axios.get('https://discord.com/api/users/@me/connections', { headers: { Authorization: `Bearer ${accessToken}` } });
+            const connectionsResponse = await axios.get('https://discord.com/api/users/@me/connections', { headers: { Authorization: `Bearer ${accessToken}` }, timeout: 15000 });
             const connections = Array.isArray(connectionsResponse.data) ? connectionsResponse.data : [];
             const twitchConnection =
                 connections.find(c => c.type === 'twitch' && c.verified === true) ||
@@ -104,6 +104,14 @@ function init(ctx, callbacks = null) {
             if (!twitchConnection) {
                 await utils.logToDiscord(`⚠️ **Link Attempt:** <@${discordId}> tried to link their account, but no Twitch connection was found on their Discord profile.`);
                 return sendHtmlResponse(res, 'No Twitch Linked', 'We could not find a Twitch account connected to your Discord profile.', false, 'Go to your personal Discord <b>User Settings</b> (the gear icon) ➡️ <b>Connections</b> ➡️ click the Twitch logo and log in. Once connected, click the <b>Sync Roles</b> button again!');
+            }
+
+            const existingOwner = Object.keys(db.userMappings.data).find(
+                dId => dId !== discordId && String(db.userMappings.data[dId]) === String(twitchConnection.id)
+            );
+            if (existingOwner) {
+                await utils.logToDiscord(`⚠️ **Duplicate Link Blocked:** <@${discordId}> tried to link Twitch ID \`${twitchConnection.id}\`, which is already linked to <@${existingOwner}>.`);
+                return sendHtmlResponse(res.status(409), 'Twitch Already Linked', 'This Twitch account is already linked to another Discord account.', false, 'If you switched Discord accounts, open a <b>Link Twitch</b> support ticket so a Moderator can unlink the old account first.');
             }
 
             db.userMappings.data[discordId] = twitchConnection.id;
@@ -184,7 +192,7 @@ function init(ctx, callbacks = null) {
                 code: code,
                 grant_type: 'authorization_code',
                 redirect_uri: redirectUri
-            }).toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+            }).toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 15000 });
 
             const newAccess = tokenRes.data?.access_token;
             if (!newAccess) {
@@ -195,7 +203,8 @@ function init(ctx, callbacks = null) {
                 headers: {
                     'Client-ID': process.env.TWITCH_CLIENT_ID,
                     'Authorization': `Bearer ${newAccess}`
-                }
+                },
+                timeout: 15000
             });
             const authedUser = verifyRes.data?.data?.[0];
             if (!process.env.TWITCH_BROADCASTER_ID || !authedUser || authedUser.id !== process.env.TWITCH_BROADCASTER_ID) {

@@ -39,6 +39,16 @@ function getTicketOpenerId(channel) {
     return channel?.permissionOverwrites?.cache?.find(pw => pw.type === 1 && pw.id !== ctx.client.user.id)?.id || null;
 }
 
+function getTicketClaimerId(channel) {
+    const match = channel?.topic?.match(/Claimed By:\s*(\d{17,20})/);
+    return match ? match[1] : null;
+}
+
+function formatTicketDescription(field1Name, subject, field2Name, details) {
+    const full = `**${field1Name}:**\n${subject}\n\n**${field2Name}:**\n${details}`;
+    return full.length > 4096 ? `${full.slice(0, 4093)}...` : full;
+}
+
 async function closeTicket(channel, triggerUser) {
     if (!channel || closingTickets.has(channel.id)) return;
     closingTickets.add(channel.id);
@@ -167,10 +177,76 @@ async function handleSlashCommand(interaction) {
         return true;
     }
 
+    if (interaction.commandName === 'tickets-active') {
+        if (!isTicketStaff(interaction.member)) {
+            await interaction.reply({ content: '❌ Only staff can view active tickets.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        const channels = await interaction.guild.channels.fetch().catch(() => null);
+        const activeTickets = channels
+            ? [...channels.values()].filter(ch => ch && ch.type === ChannelType.GuildText && TICKET_CHANNEL_RE.test(ch.name || ''))
+            : [];
+        if (activeTickets.length === 0) {
+            await interaction.reply({ content: '✅ There are currently no open support tickets.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        const lines = activeTickets.slice(0, 25).map(ch => {
+            const openerId = getTicketOpenerId(ch);
+            const claimerId = getTicketClaimerId(ch);
+            const claimBadge = claimerId ? `Claimed by <@${claimerId}>` : 'Unclaimed';
+            return `• <#${ch.id}> - Opener: ${openerId ? `<@${openerId}>` : 'Unknown'} (${claimBadge})`;
+        });
+        const embed = new EmbedBuilder()
+            .setColor('#a8d64d')
+            .setTitle(`🎫 Active Support Tickets (${activeTickets.length})`)
+            .setDescription(lines.join('\n').slice(0, 4096))
+            .setTimestamp();
+        await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+        return true;
+    }
+
     return false;
 }
 
 async function handleButton(interaction) {
+    if (interaction.customId === 'btn_ticket_claim') {
+        if (!TICKET_CHANNEL_RE.test(interaction.channel?.name || '')) {
+            await interaction.reply({ content: '❌ Not a valid ticket channel.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        if (!isTicketStaff(interaction.member)) {
+            await interaction.reply({ content: '❌ Only staff members can claim or unclaim tickets.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        const openerId = getTicketOpenerId(interaction.channel);
+        const currentClaimer = getTicketClaimerId(interaction.channel);
+        const isUnclaiming = currentClaimer === interaction.user.id;
+        const newClaimer = isUnclaiming ? null : interaction.user.id;
+        const baseTopic = openerId ? `Ticket Opener: ${openerId}` : 'Ticket';
+        const newTopic = newClaimer ? `${baseTopic} | Claimed By: ${newClaimer}` : baseTopic;
+        await interaction.channel.setTopic(newTopic).catch(() => {});
+
+        const existingEmbed = interaction.message?.embeds?.[0];
+        if (existingEmbed) {
+            const updatedEmbed = EmbedBuilder.from(existingEmbed);
+            const fields = (existingEmbed.fields || []).filter(f => f.name !== 'Assigned Staff');
+            fields.push({ name: 'Assigned Staff', value: newClaimer ? `<@${newClaimer}>` : 'Unclaimed', inline: true });
+            updatedEmbed.setFields(fields);
+            const actionRow = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId('btn_ticket_claim')
+                    .setLabel(newClaimer ? '🔄 Unclaim Ticket' : '🙋 Claim Ticket')
+                    .setStyle(newClaimer ? ButtonStyle.Secondary : ButtonStyle.Primary),
+                new ButtonBuilder().setCustomId('btn_ticket_close').setLabel('🔒 Close Ticket').setStyle(ButtonStyle.Danger)
+            );
+            await interaction.update({ embeds: [updatedEmbed], components: [actionRow] });
+        } else {
+            await interaction.reply({ content: newClaimer ? `🙋 Ticket claimed by <@${newClaimer}>.` : '🔄 Ticket unclaimed.', flags: MessageFlags.Ephemeral });
+        }
+        await utils.logToDiscord(`🎫 **Ticket ${newClaimer ? 'Claimed' : 'Unclaimed'}:** <@${interaction.user.id}> ${newClaimer ? 'claimed' : 'unclaimed'} \`${interaction.channel.name}\`.`, [], process.env.CHANNEL_TICKET_LOGS);
+        return true;
+    }
+
     if (interaction.customId === 'btn_ticket_close') {
         if (!TICKET_CHANNEL_RE.test(interaction.channel?.name || '')) {
             await interaction.reply({ content: '❌ Not a valid ticket channel.', flags: MessageFlags.Ephemeral });
@@ -217,10 +293,10 @@ async function handleSelectMenu(interaction) {
         const modal = new ModalBuilder().setCustomId(`modal_ticket_${reason}`).setTitle(reasonLabel);
         modal.addComponents(
             new ActionRowBuilder().addComponents(
-                new TextInputBuilder().setCustomId('ticket_subject').setLabel(input1Label).setPlaceholder(input1Placeholder).setStyle(TextInputStyle.Short).setRequired(true)
+                new TextInputBuilder().setCustomId('ticket_subject').setLabel(input1Label).setPlaceholder(input1Placeholder).setStyle(TextInputStyle.Short).setMaxLength(150).setRequired(true)
             ),
             new ActionRowBuilder().addComponents(
-                new TextInputBuilder().setCustomId('ticket_details').setLabel(input2Label).setPlaceholder(input2Placeholder).setStyle(TextInputStyle.Paragraph).setRequired(true)
+                new TextInputBuilder().setCustomId('ticket_details').setLabel(input2Label).setPlaceholder(input2Placeholder).setStyle(TextInputStyle.Paragraph).setMaxLength(3500).setRequired(true)
             )
         );
         await interaction.showModal(modal);
@@ -269,6 +345,7 @@ async function handleModal(interaction) {
             }
         }
 
+        let createdChannel = null;
         try {
             const ticketChannel = await interaction.guild.channels.create({
                 name: safeChannelName,
@@ -277,25 +354,33 @@ async function handleModal(interaction) {
                 parent: interaction.channel?.parentId,
                 permissionOverwrites: permissionOverwrites
             });
+            createdChannel = ticketChannel;
             const embed = new EmbedBuilder()
                 .setColor('#a8d64d')
                 .setAuthor({ name: `${interaction.user.tag}`, iconURL: interaction.user.displayAvatarURL() })
                 .setTitle(`🎫 Ticket #${ticketNumStr}: ${reasonLabel}`)
-                .setDescription(`**${field1Name}:**\n${subject}\n\n**${field2Name}:**\n${details}`)
+                .setDescription(formatTicketDescription(field1Name, subject, field2Name, details))
+                .addFields({ name: 'Assigned Staff', value: 'Unclaimed', inline: true })
                 .setFooter({ text: 'FrogBot Support System' })
                 .setTimestamp();
-            const closeBtn = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('btn_ticket_close').setLabel('🔒 Close Ticket').setStyle(ButtonStyle.Danger));
+            const actionRow = new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId('btn_ticket_claim').setLabel('🙋 Claim Ticket').setStyle(ButtonStyle.Primary),
+                new ButtonBuilder().setCustomId('btn_ticket_close').setLabel('🔒 Close Ticket').setStyle(ButtonStyle.Danger)
+            );
             const modPing = process.env.ROLE_MODERATOR ? `<@&${process.env.ROLE_MODERATOR}>` : '';
 
             const safeSubject = subject.replace(/[`\r\n]/g, '').trim();
             let welcomeMsg = `Welcome <@${interaction.user.id}>! ${modPing} A staff member will be with you shortly to help.`;
             if (reason === 'link_twitch') welcomeMsg += `\n\n*Staff: You can use \`/admin-link-user user:@${interaction.user.username} twitch_name:${safeSubject}\` to instantly connect this user!*`;
 
-            await ticketChannel.send({ content: welcomeMsg, embeds: [embed], components: [closeBtn] });
+            await ticketChannel.send({ content: welcomeMsg, embeds: [embed], components: [actionRow] });
             await interaction.editReply({ content: `✅ Ticket successfully created! Head over to <#${ticketChannel.id}>` });
             await utils.logToDiscord(`🎫 **New Ticket:** <@${interaction.user.id}> opened **${safeChannelName}** -> <#${ticketChannel.id}>`, [], process.env.CHANNEL_TICKET_LOGS);
         } catch (err) {
             console.error('Failed to create ticket channel:', err);
+            if (createdChannel) {
+                await createdChannel.delete('Cleanup orphaned ticket channel after welcome send failure').catch(() => {});
+            }
             await interaction.editReply({ content: '❌ Failed to create ticket channel.' });
         }
         return true;
@@ -305,6 +390,7 @@ async function handleModal(interaction) {
 
 module.exports = {
     init,
+    formatTicketDescription,
     handleSlashCommand,
     handleButton,
     handleSelectMenu,

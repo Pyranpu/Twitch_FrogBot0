@@ -116,6 +116,12 @@ async function handleSlashCommand(interaction) {
 
             const twitchId = userRes.data.data[0].id;
             const resolvedLogin = userRes.data.data[0].login.toLowerCase();
+            const existingOwner = Object.keys(db.userMappings.data).find(
+                dId => dId !== targetUser.id && String(db.userMappings.data[dId]) === String(twitchId)
+            );
+            if (existingOwner) {
+                return interaction.editReply(`❌ Twitch account **${resolvedLogin}** (\`${twitchId}\`) is already linked to <@${existingOwner}>. Unlink or reassign that Discord account first.`);
+            }
             db.userMappings.data[targetUser.id] = twitchId;
             db.userMappings.save();
             await utils.logToDiscord(`🔗 **Admin Action:** <@${interaction.user.id}> manually linked <@${targetUser.id}> to Twitch account **${resolvedLogin}** (\`${twitchId}\`) bypassing the website.`);
@@ -152,16 +158,20 @@ async function handleSlashCommand(interaction) {
     }
 
     if (interaction.commandName === 'custom-command') {
+        const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
         if (interaction.options.getSubcommand() === 'create') {
-            const trigger = interaction.options.getString('trigger').toLowerCase();
+            const trigger = interaction.options.getString('trigger').toLowerCase().trim();
+            if (!trigger || FORBIDDEN_KEYS.has(trigger)) {
+                return interaction.reply({ content: '❌ Invalid command trigger name.', flags: MessageFlags.Ephemeral });
+            }
             const response = interaction.options.getString('response');
             db.customCommands.data[trigger] = response;
             db.customCommands.save();
             await utils.logToDiscord(`🛠️ **Admin Action:** <@${interaction.user.id}> added custom command \`${trigger}\`.`);
             return interaction.reply({ content: `✅ Custom command **${trigger}** has been saved!\n**Response:** ${response}`, flags: MessageFlags.Ephemeral });
         } else if (interaction.options.getSubcommand() === 'delete') {
-            const trigger = interaction.options.getString('trigger').toLowerCase();
-            if (!db.customCommands.data[trigger]) return interaction.reply({ content: `❌ Command **${trigger}** does not exist.`, flags: MessageFlags.Ephemeral });
+            const trigger = interaction.options.getString('trigger').toLowerCase().trim();
+            if (FORBIDDEN_KEYS.has(trigger) || !Object.prototype.hasOwnProperty.call(db.customCommands.data, trigger)) return interaction.reply({ content: `❌ Command **${trigger}** does not exist.`, flags: MessageFlags.Ephemeral });
             delete db.customCommands.data[trigger];
             db.customCommands.save();
             await utils.logToDiscord(`🛠️ **Admin Action:** <@${interaction.user.id}> deleted custom command \`${trigger}\`.`);
@@ -175,13 +185,18 @@ async function handleSlashCommand(interaction) {
     }
 
     if (interaction.commandName === 'auto-responder') {
+        const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
         const sub = interaction.options.getSubcommand();
         if (sub === 'add') {
             const trig = interaction.options.getString('trigger').trim().toLowerCase();
+            if (!trig || FORBIDDEN_KEYS.has(trig)) {
+                return interaction.reply({ content: '❌ Invalid auto-responder trigger.', flags: MessageFlags.Ephemeral });
+            }
             const resp = interaction.options.getString('response');
             const exact = interaction.options.getBoolean('exact_match') || false;
             db.autoResponses.data[trig] = { response: resp, exact: exact, lastUsed: 0 };
             db.autoResponses.save();
+            if (typeof utils.clearAutoResponseRegexCache === 'function') utils.clearAutoResponseRegexCache();
             return interaction.reply({ content: `✅ Created Auto-Response! Trigger: **${trig}** (Exact: ${exact})`, flags: MessageFlags.Ephemeral });
         } else if (sub === 'delete') {
             const trig = interaction.options.getString('trigger').trim().toLowerCase();
@@ -191,6 +206,7 @@ async function handleSlashCommand(interaction) {
             }
             matchingKeys.forEach(k => delete db.autoResponses.data[k]);
             db.autoResponses.save();
+            if (typeof utils.clearAutoResponseRegexCache === 'function') utils.clearAutoResponseRegexCache();
             return interaction.reply({ content: `✅ Deleted Auto-Response for **${trig}**!`, flags: MessageFlags.Ephemeral });
         } else if (sub === 'list') {
             const list = Object.entries(db.autoResponses.data).map(([k, v]) => `\`${k}\` -> "${v.response}" (Exact: ${v.exact})`).join('\n');

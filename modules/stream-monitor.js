@@ -118,9 +118,17 @@ async function monitorStreamStatus() {
             } catch (e) {
                 console.error('Stream Monitor ScheduledEvent Sync Error:', e.message || e);
             }
+            if (typeof ctx.state.updateScheduleBoard === 'function') {
+                await ctx.state.updateScheduleBoard().catch(() => {});
+            }
         } else {
+            const wasLive = Boolean(ctx.state.isStreamLive);
             ctx.state.isStreamLive = false;
             ctx.state.liveAnnouncementId = null;
+            if (wasLive) {
+                db.scheduleConfig.data.lastLiveAt = Date.now();
+                db.scheduleConfig.save();
+            }
             if (existingMessage) {
                 const authorName = existingMessage.embeds[0].author?.name?.replace('is LIVE', 'was live') || 'Stream was live';
                 const offlineEmbed = EmbedBuilder.from(existingMessage.embeds[0])
@@ -137,10 +145,15 @@ async function monitorStreamStatus() {
                 const events = await guild.scheduledEvents.fetch();
                 const targetLogin = ctx.state.cachedBroadcasterProfile?.login;
                 const matchPattern = targetLogin ? `twitch.tv/${targetLogin}` : 'twitch.tv';
-                const activeEvent = [...events.values()].find(e => e.entityMetadata?.location?.includes(matchPattern) && e.status === 2);
-                if (activeEvent) await activeEvent.edit({ status: 3 });
+                const activeEvents = [...events.values()].filter(e => e.entityMetadata?.location?.includes(matchPattern) && e.status === 2);
+                for (const activeEvent of activeEvents) {
+                    await activeEvent.edit({ status: 3 }).catch(() => {});
+                }
             } catch (err) {
                 console.error('Stream Monitor End Event Error:', err.message || err);
+            }
+            if (typeof ctx.state.updateScheduleBoard === 'function') {
+                await ctx.state.updateScheduleBoard().catch(() => {});
             }
         }
     } catch (error) {

@@ -3,7 +3,9 @@ const {
     MessageFlags,
     ActionRowBuilder,
     ButtonBuilder,
-    ButtonStyle
+    ButtonStyle,
+    EmbedBuilder,
+    StringSelectMenuBuilder
 } = require('discord.js');
 const db        = require('../lib/db');
 const constants = require('../lib/constants');
@@ -299,6 +301,34 @@ async function handleSlashCommand(interaction) {
         const targetMembers = members.filter(m => (process.env.ROLE_FOLLOWER && m.roles.cache.has(process.env.ROLE_FOLLOWER)) || (process.env.ROLE_SUBSCRIBER && m.roles.cache.has(process.env.ROLE_SUBSCRIBER)));
         let checked = 0; let updated = 0; let skippedVipReg = 0; let skippedMod = 0; let skippedImmune = 0; let skippedNoLink = 0;
 
+        // Pre-batch missing Twitch logins in chunks of up to 100 IDs
+        const missingIds = [];
+        for (const [id] of targetMembers) {
+            const twitchId = db.userMappings.data[id];
+            if (twitchId && !db.twitchNames.data[id]) missingIds.push({ discordId: id, twitchId });
+        }
+        if (missingIds.length > 0) {
+            const loginByTwitchId = new Map();
+            for (let i = 0; i < missingIds.length; i += 100) {
+                const chunkIds = [...new Set(missingIds.slice(i, i + 100).map(x => x.twitchId))];
+                try {
+                    const userRes = await api.helixGet('users', { id: chunkIds });
+                    for (const u of (userRes.data?.data || [])) {
+                        if (u?.id && u?.login) loginByTwitchId.set(String(u.id), u.login.toLowerCase());
+                    }
+                } catch (e) {}
+            }
+            let namesSaved = false;
+            for (const { discordId, twitchId } of missingIds) {
+                const login = loginByTwitchId.get(String(twitchId));
+                if (login) {
+                    db.twitchNames.data[discordId] = login;
+                    namesSaved = true;
+                }
+            }
+            if (namesSaved) db.twitchNames.save();
+        }
+
         for (const [id, member] of targetMembers) {
             checked++;
             if ((process.env.ROLE_VIP && member.roles.cache.has(process.env.ROLE_VIP)) || member.roles.cache.has(constants.ROLE_TWITCH_REGULAR)) { skippedVipReg++; continue; }
@@ -306,26 +336,53 @@ async function handleSlashCommand(interaction) {
             const twitchId = db.userMappings.data[id];
             if (!twitchId) { skippedNoLink++; continue; }
 
-            let twitchName = db.twitchNames.data[id]?.toLowerCase();
-            if (!twitchName) {
-                try {
-                    const userRes = await api.helixGet('users', { id: twitchId });
-                    const user = userRes.data?.data?.[0];
-                    if (!user?.login) { skippedNoLink++; continue; }
-                    twitchName = user.login.toLowerCase();
-                    db.twitchNames.data[id] = twitchName;
-                    db.twitchNames.save();
-                } catch (e) { skippedNoLink++; continue; }
-            }
+            const twitchName = db.twitchNames.data[id]?.toLowerCase();
+            if (!twitchName) { skippedNoLink++; continue; }
 
             const currentName = member.nickname || member.user.username;
             if (currentName.toLowerCase() !== twitchName) {
-                try { await member.setNickname(twitchName); updated++; } catch (e) { skippedImmune++; }
+                try {
+                    await member.setNickname(twitchName);
+                    updated++;
+                    await new Promise(res => setTimeout(res, 250));
+                } catch (e) { skippedImmune++; }
             }
-            await new Promise(res => setTimeout(res, 500));
         }
         await utils.logToDiscord(`🛠️ **Admin Action:** <@${interaction.user.id}> forced a mass nickname sync. Updated: **${updated}**, Skipped/Errors: **${skippedVipReg + skippedMod + skippedImmune + skippedNoLink}**.`);
         await interaction.editReply(`✅ Mass nickname sync complete!\n\n**Checked:** ${checked}\n**Updated:** ${updated}\n**Skipped (VIP/Regular):** ${skippedVipReg}\n**Skipped (Moderator):** ${skippedMod}\n**Skipped (Immune/Owner):** ${skippedImmune}\n**Skipped (Manually Assigned / No Link):** ${skippedNoLink}`);
+        return true;
+    }
+
+    if (interaction.commandName === 'spawn-notif-menu') {
+        const targetChannel = interaction.options.getChannel('channel') || interaction.channel;
+        const roleOpts = [];
+        const streamRole = interaction.options.getRole('stream_role') || (process.env.ROLE_STREAM_NOTIFS ? interaction.guild.roles.cache.get(process.env.ROLE_STREAM_NOTIFS) : null);
+        const giveawayRole = interaction.options.getRole('giveaway_role') || (process.env.ROLE_GIVEAWAY_PING ? interaction.guild.roles.cache.get(process.env.ROLE_GIVEAWAY_PING) : null);
+        const extraRole = interaction.options.getRole('extra_role');
+
+        if (streamRole) roleOpts.push({ label: streamRole.name, description: 'Get pinged when the stream goes live', value: `notif_${streamRole.id}`, emoji: '🔴' });
+        if (giveawayRole) roleOpts.push({ label: giveawayRole.name, description: 'Get pinged when a new giveaway starts', value: `notif_${giveawayRole.id}`, emoji: '🎁' });
+        if (extraRole) roleOpts.push({ label: extraRole.name, description: 'Opt-in community notification role', value: `notif_${extraRole.id}`, emoji: '🔔' });
+
+        if (roleOpts.length === 0) {
+            await interaction.reply({ content: '❌ Provide at least one role option (or set ROLE_STREAM_NOTIFS / ROLE_GIVEAWAY_PING in .env).', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+
+        const embed = new EmbedBuilder()
+            .setColor('#a8d64d')
+            .setTitle('🔔 Opt-In Notification Roles')
+            .setDescription('Choose which pings you want to receive! Selecting a role adds it; deselecting removes it.');
+        const row = new ActionRowBuilder().addComponents(
+            new StringSelectMenuBuilder()
+                .setCustomId('select_notif_roles')
+                .setPlaceholder('Select your notification roles')
+                .setMinValues(0)
+                .setMaxValues(roleOpts.length)
+                .addOptions(roleOpts)
+        );
+        await targetChannel.send({ embeds: [embed], components: [row] });
+        await interaction.reply({ content: `✅ Opt-in Notification Roles menu spawned in <#${targetChannel.id}>!`, flags: MessageFlags.Ephemeral });
         return true;
     }
 
@@ -348,6 +405,37 @@ async function handleButton(interaction) {
     return false;
 }
 
+async function handleSelectMenu(interaction) {
+    if (interaction.customId === 'select_notif_roles') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+        if (!member) return interaction.editReply('❌ Could not find your server membership.');
+
+        const menu = interaction.component;
+        const allMenuRoleIds = (menu?.options || []).map(o => o.value.replace(/^notif_/, '')).filter(Boolean);
+        const selectedRoleIds = new Set(interaction.values.map(v => v.replace(/^notif_/, '')));
+
+        const added = [];
+        const removed = [];
+        for (const rId of allMenuRoleIds) {
+            if (selectedRoleIds.has(rId) && !member.roles.cache.has(rId)) {
+                await member.roles.add(rId).catch(() => {});
+                added.push(`<@&${rId}>`);
+            } else if (!selectedRoleIds.has(rId) && member.roles.cache.has(rId)) {
+                await member.roles.remove(rId).catch(() => {});
+                removed.push(`<@&${rId}>`);
+            }
+        }
+        const summary = [
+            added.length > 0 ? `Added: ${added.join(', ')}` : null,
+            removed.length > 0 ? `Removed: ${removed.join(', ')}` : null
+        ].filter(Boolean).join('\n') || 'No role changes needed.';
+        await interaction.editReply(`✅ **Notification Roles Updated**\n${summary}`);
+        return true;
+    }
+    return false;
+}
+
 module.exports = {
     init,
     cacheTwitchRoles,
@@ -356,5 +444,6 @@ module.exports = {
     autoSyncAllRoles,
     handleGuildMemberUpdate,
     handleSlashCommand,
-    handleButton
+    handleButton,
+    handleSelectMenu
 };

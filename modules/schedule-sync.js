@@ -9,6 +9,7 @@ let ctx; // { client, state }
 function init(_ctx) {
     ctx = _ctx;
     ctx.state.isAutoSyncEnabled = db.scheduleConfig.data.autoSyncEnabled !== false;
+    ctx.state.updateScheduleBoard = updateScheduleBoard;
 }
 
 async function autoSyncSchedule(interaction = null, manualWipeCount = 0) {
@@ -128,9 +129,59 @@ async function autoSyncSchedule(interaction = null, manualWipeCount = 0) {
                 }
             }
         }
+        ctx.state.lastScheduleSegments = validTwitchSegments;
+        await updateScheduleBoard(validTwitchSegments);
         return { success: true, added: addedCount, updated: updatedCount, deleted: deletedCount };
     } catch (error) {
         return { success: false, reason: utils.explainTwitchError(error) };
+    }
+}
+
+function buildScheduleBoardEmbed(segments = []) {
+    const { EmbedBuilder } = require('discord.js');
+    const isLive = Boolean(ctx?.state?.isStreamLive);
+    const login = ctx?.state?.cachedBroadcasterProfile?.login || 'streamer';
+    const lastLiveAt = db.scheduleConfig.data.lastLiveAt;
+    const statusLine = isLive
+        ? `🔴 **LIVE NOW!** Watch at https://twitch.tv/${login}`
+        : lastLiveAt
+            ? `⚪ Currently Offline • Last live <t:${Math.floor(lastLiveAt / 1000)}:R>`
+            : `⚪ Currently Offline • https://twitch.tv/${login}`;
+
+    const upcoming = (segments || [])
+        .filter(s => s?.startTime && s.startTime.getTime() > Date.now() - 15 * 60 * 1000)
+        .slice(0, 7);
+
+    const scheduleLines = upcoming.length > 0
+        ? upcoming.map(s => {
+            const unix = Math.floor(s.startTime.getTime() / 1000);
+            return `• **${s.name}** (${s.category || 'Just Chatting'})\n  <t:${unix}:F> (<t:${unix}:R>)`;
+        }).join('\n')
+        : '*No upcoming scheduled streams posted on Twitch yet.*';
+
+    return new EmbedBuilder()
+        .setColor(isLive ? '#9146FF' : '#87bdd8')
+        .setTitle(isLive ? '🔴 LIVE NOW - Stream Schedule' : '📅 Upcoming Stream Schedule')
+        .setDescription(`${statusLine}\n\n${scheduleLines}`)
+        .setFooter({ text: 'Times automatically display in your local timezone' })
+        .setTimestamp();
+}
+
+async function updateScheduleBoard(segments = null) {
+    const channelId = db.scheduleConfig.data.boardChannelId;
+    const messageId = db.scheduleConfig.data.boardMessageId;
+    if (!channelId || !messageId || !ctx?.client) return false;
+    try {
+        const ch = await ctx.client.channels.fetch(channelId).catch(() => null);
+        if (!ch) return false;
+        const msg = await ch.messages.fetch(messageId).catch(() => null);
+        if (!msg) return false;
+        const cachedSegments = segments || ctx.state.lastScheduleSegments || [];
+        const embed = buildScheduleBoardEmbed(cachedSegments);
+        await msg.edit({ embeds: [embed] }).catch(() => {});
+        return true;
+    } catch (_) {
+        return false;
     }
 }
 
@@ -142,6 +193,20 @@ async function handleSlashCommand(interaction) {
         ctx.state.isAutoSyncEnabled = enabled;
         await utils.logToDiscord(`⚙️ **Settings Changed:** <@${interaction.user.id}> turned Schedule Auto-Sync **${enabled ? 'ON' : 'OFF'}**.`);
         return interaction.reply({ content: `✅ Background Schedule Auto-Sync is now **${enabled ? 'ON' : 'OFF'}**.`, flags: MessageFlags.Ephemeral });
+    }
+
+    if (interaction.commandName === 'spawn-schedule-board') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const targetChannel = interaction.options.getChannel('channel') || interaction.channel;
+        const res = await autoSyncSchedule(interaction);
+        const embed = buildScheduleBoardEmbed(ctx.state.lastScheduleSegments || []);
+        const msg = await targetChannel.send({ embeds: [embed] });
+        await msg.pin().catch(() => {});
+        db.scheduleConfig.data.boardChannelId = targetChannel.id;
+        db.scheduleConfig.data.boardMessageId = msg.id;
+        db.scheduleConfig.save();
+        await interaction.editReply(`✅ Pinned auto-updating Schedule Board in <#${targetChannel.id}>${res.success ? ' and synced latest Twitch schedule' : ''}!`);
+        return true;
     }
 
     if (interaction.commandName === 'sync-schedule') {
@@ -190,5 +255,7 @@ async function handleSlashCommand(interaction) {
 module.exports = {
     init,
     autoSyncSchedule,
+    buildScheduleBoardEmbed,
+    updateScheduleBoard,
     handleSlashCommand
 };

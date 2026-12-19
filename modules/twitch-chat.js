@@ -447,25 +447,38 @@ function attachChatEventHandlers() {
             const userId = tags['user-id'];
             const trimmedMsg = message.trim();
             const isBangCommand = trimmedMsg.startsWith('!');
+            const firstToken = isBangCommand ? trimmedMsg.split(/\s+/)[0].toLowerCase() : '';
 
-            // Cross-platform Moderator Check (only needed for ! commands)
+            // Cross-platform Moderator Check (gated behind known mod commands + 5-min TTL cache)
             let isMod = Boolean(tags.badges?.broadcaster || tags.badges?.moderator);
-            if (!isMod && isBangCommand && userId) {
+            const MOD_ONLY_COMMANDS = new Set([
+                '!addbits', '!setbits', '!addgifts', '!setgifts',
+                '!q', '!next', '!done', '!remove', '!kick', '!skip', '!open', '!close', '!clearq', '!priority', '!random', '!lobby',
+                '!lend', '!return', '!clearitem', '!drop', '!wipe', '!match', '!transfer', '!borrows', '!items', '!give'
+            ]);
+            if (!isMod && isBangCommand && userId && MOD_ONLY_COMMANDS.has(firstToken)) {
                 const discordId = Object.keys(db.userMappings.data).find(key => db.userMappings.data[key] === userId);
                 if (discordId) {
-                    try {
-                        const guild = await ctx.client.guilds.fetch(process.env.DISCORD_GUILD_ID).catch(() => null);
-                        if (guild) {
-                            const member = await guild.members.fetch(discordId).catch(() => null);
-                            if (member && (
-                                member.permissions.has(PermissionFlagsBits.Administrator) ||
-                                constants.IMMUNE_MOD_ROLES.some(r => member.roles.cache.has(r)) ||
-                                member.roles.cache.some(r => r.name.toLowerCase().includes('frogerator') || r.name.toLowerCase().includes('admin'))
-                            )) {
-                                isMod = true;
+                    if (!ctx.state.discordModCache) ctx.state.discordModCache = new Map();
+                    const cached = ctx.state.discordModCache.get(discordId);
+                    if (cached && cached.expiresAt > Date.now()) {
+                        isMod = cached.isMod;
+                    } else {
+                        try {
+                            const guild = await ctx.client.guilds.fetch(process.env.DISCORD_GUILD_ID).catch(() => null);
+                            if (guild) {
+                                const member = await guild.members.fetch(discordId).catch(() => null);
+                                if (member && (
+                                    member.permissions.has(PermissionFlagsBits.Administrator) ||
+                                    constants.IMMUNE_MOD_ROLES.some(r => member.roles.cache.has(r)) ||
+                                    member.roles.cache.some(r => r.name.toLowerCase().includes('frogerator') || r.name.toLowerCase().includes('admin'))
+                                )) {
+                                    isMod = true;
+                                }
                             }
-                        }
-                    } catch (e) {}
+                            ctx.state.discordModCache.set(discordId, { isMod, expiresAt: Date.now() + 5 * 60 * 1000 });
+                        } catch (e) {}
+                    }
                 }
             }
 
@@ -539,6 +552,7 @@ function attachChatEventHandlers() {
                 }
 
                 const targetId = (await resolveTwitchUserId(targetName)) || `user_${targetName}`;
+                utils.mergeSyntheticChatStats(targetId, targetName, false);
                 const stats = ensureUserStats(targetId, targetName);
                 if (trigger === '!addbits') stats.bits = Math.max(0, (stats.bits || 0) + amount);
                 if (trigger === '!setbits') stats.bits = Math.max(0, amount);

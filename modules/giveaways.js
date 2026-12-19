@@ -64,6 +64,7 @@ async function sendGiveawayBuilder(interaction, isUpdate = false) {
     const state = ctx.state.giveawayBuilders.get(interaction.user.id);
     if (!state) return interaction.reply({ content: 'Session expired.', flags: MessageFlags.Ephemeral });
 
+    const lockLabel = state.requireLinkedTwitch ? '🔒 Linked Twitch Required' : '`Off`';
     const embed = new EmbedBuilder().setColor('#87bdd8').setTitle('🛠️ Giveaway Builder').setDescription('Use the menus below to configure your giveaway.').addFields(
         { name: 'Prize', value: `${state.quantity}x ${state.prize}`, inline: true },
         { name: 'Winners', value: `${state.winners}`, inline: true },
@@ -71,18 +72,23 @@ async function sendGiveawayBuilder(interaction, isUpdate = false) {
         { name: 'Target Channel', value: state.channelId ? `<#${state.channelId}>` : '`Not Selected`', inline: true },
         { name: 'Starts In', value: state.startInHours > 0 ? `${state.startInHours} Hours` : '`Immediately`', inline: true },
         { name: 'Host', value: `<@${state.hostId}>`, inline: true },
-        { name: 'Eligible Roles', value: state.eligibleRoles.length > 0 ? state.eligibleRoles.map(id => `<@&${id}>`).join(' ') : '`Everyone`' },
-        { name: 'Blocked Roles', value: state.blacklistedRoles.length > 0 ? state.blacklistedRoles.map(id => `<@&${id}>`).join(' ') : '`None`' },
+        { name: 'Anti-Alt Lock', value: lockLabel, inline: true },
         { name: 'Auto-Award Roles', value: state.awardRoles.length > 0 ? state.awardRoles.map(id => `<@&${id}>`).join(' ') : '`None`', inline: true },
-        { name: 'Role Duration', value: state.awardDurationHours > 0 ? `${state.awardDurationHours} Hours` : '`Permanent`', inline: true }
+        { name: 'Role Duration', value: state.awardDurationHours > 0 ? `${state.awardDurationHours} Hours` : '`Permanent`', inline: true },
+        { name: 'Eligible Roles', value: state.eligibleRoles.length > 0 ? state.eligibleRoles.map(id => `<@&${id}>`).join(' ') : '`Everyone`' },
+        { name: 'Blocked Roles', value: state.blacklistedRoles.length > 0 ? state.blacklistedRoles.map(id => `<@&${id}>`).join(' ') : '`None`' }
     );
     const row1 = new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder().setCustomId('select_gw_channel').setPlaceholder('Select Target Channel').setChannelTypes(ChannelType.GuildText));
     const row2 = new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId('select_gw_eligible').setPlaceholder('Select Eligible Roles (Optional)').setMinValues(0).setMaxValues(10));
     const row3 = new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId('select_gw_blacklist').setPlaceholder('Select Blacklisted Roles (Optional)').setMinValues(0).setMaxValues(10));
     const row4 = new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId('select_gw_award_roles').setPlaceholder('Select Roles to Auto-Award Winners (Optional)').setMinValues(0).setMaxValues(5));
     const row5 = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('btn_gw_edit').setLabel('📝 Edit Details').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('btn_gw_edit').setLabel('📝 Edit').setStyle(ButtonStyle.Primary),
         new ButtonBuilder().setCustomId('btn_gw_settings').setLabel('⚙️ Advanced').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId('btn_gw_toggle_twitch_lock')
+            .setLabel(state.requireLinkedTwitch ? '🔒 Twitch Lock: ON' : '🔓 Twitch Lock: OFF')
+            .setStyle(state.requireLinkedTwitch ? ButtonStyle.Success : ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId('btn_gw_launch').setLabel('🚀 Launch').setStyle(ButtonStyle.Success),
         new ButtonBuilder().setCustomId('btn_gw_cancel').setLabel('Cancel').setStyle(ButtonStyle.Danger)
     );
@@ -94,6 +100,28 @@ async function sendGiveawayBuilder(interaction, isUpdate = false) {
 const BUILDER_TTL_MS = 30 * 60 * 1000;
 const LIVE_EMBED_DEBOUNCE_MS = 2500;
 const liveEmbedTimers = new Map();
+const inFlightEntries = new Set();
+
+function buildLiveGiveawayComponents(isPending = false, isPaused = false) {
+    const disabled = isPending || isPaused;
+    const enterLabel = isPending
+        ? '🎉 Enter Giveaway (Starts Soon)'
+        : isPaused
+            ? '⏸️ Giveaway Paused'
+            : '🎉 Enter Giveaway';
+    return [new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('btn_gw_enter').setLabel(enterLabel).setStyle(ButtonStyle.Success).setDisabled(disabled),
+        new ButtonBuilder().setCustomId('btn_gw_leave').setLabel('Leave').setStyle(ButtonStyle.Danger).setDisabled(disabled),
+        new ButtonBuilder().setCustomId('btn_gw_odds').setLabel('📊 My Odds').setStyle(ButtonStyle.Secondary).setDisabled(isPending)
+    )];
+}
+
+function buildLiveGiveawayDescription(gw, totalTickets, participantCount) {
+    const claimText = getClaimText(gw.awardRoles, false);
+    const lockLine = gw.requireLinkedTwitch ? '\n🔒 **Anti-Alt Lock:** Linked Twitch Account Required' : '';
+    const statusLine = gw.paused ? '**Status:** ⏸️ Paused\n' : `**Ends:** <t:${Math.floor(gw.endTime / 1000)}:R>\n`;
+    return `${gw.description || 'Enter below for a chance to win!'}\n\n**Winners:** ${gw.winnersCount}\n**Entries:** ${totalTickets} (${participantCount} participants)\n${statusLine}**Hosted by:** <@${gw.hostId}>${lockLine}${claimText}`;
+}
 
 function pruneGiveawayBuilders(now = Date.now()) {
     const builders = ctx?.state?.giveawayBuilders;
@@ -117,8 +145,7 @@ function updateGiveawayLiveEmbed(interaction, gw, debounceMs = LIVE_EMBED_DEBOUN
         const entriesObj = normalizeEntries(gw.entries);
         const totalTickets = Object.values(entriesObj).reduce((a, b) => a + b, 0);
         const participantCount = Object.keys(entriesObj).length;
-        const claimText = getClaimText(gw.awardRoles, false);
-        const newDesc = `${gw.description || 'Enter below for a chance to win!'}\n\n**Winners:** ${gw.winnersCount}\n**Entries:** ${totalTickets} (${participantCount} participants)\n**Ends:** <t:${Math.floor(gw.endTime / 1000)}:R>\n**Hosted by:** <@${gw.hostId}>${claimText}`;
+        const newDesc = buildLiveGiveawayDescription(gw, totalTickets, participantCount);
         const updatedEmbed = EmbedBuilder.from(interaction.message.embeds[0]).setDescription(newDesc);
         interaction.message.edit({ embeds: [updatedEmbed] }).catch(() => {});
     };
@@ -258,7 +285,7 @@ async function handleReroll(interaction, messageId, rerollAmount, logMsg) {
 async function processGiveaways() {
     const now = Date.now();
     for (const [messageId, gw] of Object.entries(db.giveaways.data)) {
-        if (!gw.ended) {
+        if (!gw.ended && !gw.paused) {
             try {
                 if (gw.status === 'pending' && now >= gw.startTime) {
                     gw.status = 'active';
@@ -267,11 +294,9 @@ async function processGiveaways() {
                     if (channel) {
                         const message = await channel.messages.fetch(messageId).catch(() => null);
                         if (message && message.embeds?.[0]) {
-                            const claimText = getClaimText(gw.awardRoles, false);
-                            const newDesc = `${gw.description || 'Enter below!'}\n\n**Winners:** ${gw.winnersCount}\n**Entries:** 0 (0 participants)\n**Ends:** <t:${Math.floor(gw.endTime / 1000)}:R>\n**Hosted by:** <@${gw.hostId}>${claimText}`;
+                            const newDesc = buildLiveGiveawayDescription(gw, 0, 0);
                             const updatedEmbed = EmbedBuilder.from(message.embeds[0]).setColor('#a8d64d').setTitle(`🎁 Giveaway: ${gw.quantity}x ${gw.prize}`).setDescription(newDesc);
-                            const enterBtn = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('btn_gw_enter').setLabel('🎉 Enter Giveaway').setStyle(ButtonStyle.Success), new ButtonBuilder().setCustomId('btn_gw_leave').setLabel('Leave').setStyle(ButtonStyle.Danger));
-                            await message.edit({ embeds: [updatedEmbed], components: [enterBtn] });
+                            await message.edit({ embeds: [updatedEmbed], components: buildLiveGiveawayComponents(false, false) });
 
                             let finalPingText = null;
                             if (gw.customPing) finalPingText = gw.customPing;
@@ -305,6 +330,7 @@ async function handleSlashCommand(interaction) {
             channelId: null,
             eligibleRoles: [],
             blacklistedRoles: [],
+            requireLinkedTwitch: false,
             hostId: interaction.user.id,
             awardRoles: [],
             awardDurationHours: 0,
@@ -320,6 +346,52 @@ async function handleSlashCommand(interaction) {
         const messageId = interaction.options.getString('message_id');
         const rerollAmount = Math.max(1, interaction.options.getInteger('amount') || 1);
         await handleReroll(interaction, messageId, rerollAmount, (gw) => `🎲 **Giveaway Reroll:** <@${interaction.user.id}> manually rerolled \`${rerollAmount}\` winner(s) for \`${gw.prize}\`.`);
+        return true;
+    }
+
+    if (interaction.commandName === 'giveaway-pause' || interaction.commandName === 'giveaway-resume') {
+        if (!canRerollGiveaway(interaction)) {
+            await interaction.reply({ content: '❌ Only Administrators or Moderators can pause or resume giveaways.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        const messageId = interaction.options.getString('message_id');
+        const gw = db.giveaways.data[messageId];
+        if (!gw || gw.ended) {
+            await interaction.reply({ content: '❌ Active giveaway not found.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        const isPause = interaction.commandName === 'giveaway-pause';
+        if (isPause && gw.paused) {
+            await interaction.reply({ content: '⚠️ This giveaway is already paused.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        if (!isPause && !gw.paused) {
+            await interaction.reply({ content: '⚠️ This giveaway is not paused.', flags: MessageFlags.Ephemeral });
+            return true;
+        }
+        if (isPause) {
+            gw.paused = true;
+            gw.pausedAt = Date.now();
+        } else {
+            const elapsed = gw.pausedAt ? Math.max(0, Date.now() - gw.pausedAt) : 0;
+            gw.endTime = (gw.endTime || Date.now()) + elapsed;
+            gw.paused = false;
+            delete gw.pausedAt;
+        }
+        db.giveaways.save();
+        const channel = await interaction.guild.channels.fetch(gw.channelId).catch(() => null);
+        const msg = channel ? await channel.messages.fetch(messageId).catch(() => null) : null;
+        if (msg && msg.embeds?.[0]) {
+            const entriesObj = normalizeEntries(gw.entries);
+            const totalTickets = Object.values(entriesObj).reduce((a, b) => a + b, 0);
+            const participantCount = Object.keys(entriesObj).length;
+            const updatedEmbed = EmbedBuilder.from(msg.embeds[0])
+                .setColor(gw.paused ? '#f1c40f' : '#a8d64d')
+                .setDescription(buildLiveGiveawayDescription(gw, totalTickets, participantCount));
+            await msg.edit({ embeds: [updatedEmbed], components: buildLiveGiveawayComponents(gw.status === 'pending', gw.paused) }).catch(() => {});
+        }
+        await interaction.reply({ content: isPause ? `⏸️ Giveaway **${gw.prize}** paused.` : `▶️ Giveaway **${gw.prize}** resumed! New end time: <t:${Math.floor(gw.endTime / 1000)}:R>.`, flags: MessageFlags.Ephemeral });
+        await utils.logToDiscord(`${isPause ? '⏸️ **Giveaway Paused:**' : '▶️ **Giveaway Resumed:**'} <@${interaction.user.id}> ${isPause ? 'paused' : 'resumed'} \`${gw.prize}\`.`);
         return true;
     }
 
@@ -365,6 +437,14 @@ async function handleButton(interaction) {
         return true;
     }
 
+    if (interaction.customId === 'btn_gw_toggle_twitch_lock') {
+        const state = ctx.state.giveawayBuilders.get(interaction.user.id);
+        if (!state) return interaction.reply({ content: 'Builder session expired.', flags: MessageFlags.Ephemeral });
+        state.requireLinkedTwitch = !state.requireLinkedTwitch;
+        await sendGiveawayBuilder(interaction, true);
+        return true;
+    }
+
     if (interaction.customId === 'btn_gw_cancel') {
         ctx.state.giveawayBuilders.delete(interaction.user.id);
         await interaction.update({ content: '❌ Giveaway cancelled.', embeds: [], components: [] });
@@ -383,26 +463,23 @@ async function handleButton(interaction) {
 
         const embed = new EmbedBuilder().setColor(isPending ? '#f1c40f' : '#a8d64d').setTitle(`${isPending ? '⏳ Scheduled' : '🎁'} Giveaway: ${state.quantity}x ${state.prize}`).setFooter({ text: 'FrogBot Giveaways' });
         const claimText = getClaimText(state.awardRoles, false);
+        const lockLine = state.requireLinkedTwitch ? '\n🔒 **Anti-Alt Lock:** Linked Twitch Account Required' : '';
         let newDesc = `${state.description}\n\n**Winners:** ${state.winners}\n`;
         if (isPending) newDesc += `**Starts:** <t:${Math.floor(startTimeMs / 1000)}:R>\n**Ends:** <t:${Math.floor(endTimeMs / 1000)}:R>\n`;
         else newDesc += `**Entries:** 0 (0 participants)\n**Ends:** <t:${Math.floor(endTimeMs / 1000)}:R>\n`;
-        newDesc += `**Hosted by:** <@${state.hostId}>${claimText}`;
+        newDesc += `**Hosted by:** <@${state.hostId}>${lockLine}${claimText}`;
 
         embed.setDescription(newDesc);
         if (state.imageUrl) embed.setImage(state.imageUrl);
+        if (state.requireLinkedTwitch) embed.addFields({ name: '🔒 Anti-Alt Lock', value: 'Must have a linked Twitch account (`/link` or Sync Roles)' });
         if (state.eligibleRoles.length > 0) embed.addFields({ name: '✅ Required Roles', value: state.eligibleRoles.map(id => `<@&${id}>`).join(' ') });
         if (state.blacklistedRoles.length > 0) embed.addFields({ name: '⛔ Blocked Roles', value: state.blacklistedRoles.map(id => `<@&${id}>`).join(' ') });
-
-        const enterBtn = new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId('btn_gw_enter').setLabel(isPending ? '🎉 Enter Giveaway (Starts Soon)' : '🎉 Enter Giveaway').setStyle(ButtonStyle.Success).setDisabled(isPending),
-            new ButtonBuilder().setCustomId('btn_gw_leave').setLabel('Leave').setStyle(ButtonStyle.Danger).setDisabled(isPending)
-        );
 
         let finalPingText = null;
         if (state.customPing) finalPingText = state.customPing;
         else if (process.env.ROLE_GIVEAWAY_PING) finalPingText = `<@&${process.env.ROLE_GIVEAWAY_PING}>`;
 
-        const msg = await targetChannel.send({ content: finalPingText && !isPending ? `${finalPingText} 🎁 A new giveaway has started!` : undefined, embeds: [embed], components: [enterBtn] });
+        const msg = await targetChannel.send({ content: finalPingText && !isPending ? `${finalPingText} 🎁 A new giveaway has started!` : undefined, embeds: [embed], components: buildLiveGiveawayComponents(isPending, false) });
 
         db.giveaways.data[msg.id] = {
             channelId: state.channelId,
@@ -413,6 +490,8 @@ async function handleButton(interaction) {
             startTime: startTimeMs,
             endTime: endTimeMs,
             status: isPending ? 'pending' : 'active',
+            paused: false,
+            requireLinkedTwitch: Boolean(state.requireLinkedTwitch),
             eligibleRoles: state.eligibleRoles,
             blacklistedRoles: state.blacklistedRoles,
             entries: {},
@@ -427,59 +506,91 @@ async function handleButton(interaction) {
         db.giveaways.save();
         ctx.state.giveawayBuilders.delete(interaction.user.id);
         await interaction.update({ content: `✅ Giveaway successfully ${isPending ? 'scheduled' : 'launched'} in <#${state.channelId}>!`, embeds: [], components: [] });
-        await utils.logToDiscord(`🚀 **Giveaway ${isPending ? 'Scheduled' : 'Launched'}:** Setup a giveaway for \`${state.prize}\` in <#${state.channelId}>.`);
+        await utils.logToDiscord(`🚀 **Giveaway ${isPending ? 'Scheduled' : 'Launched'}:** Setup a giveaway for \`${state.prize}\` in <#${state.channelId}>${state.requireLinkedTwitch ? ' (Linked Twitch Locked)' : ''}.`);
         return true;
+    }
+
+    if (interaction.customId === 'btn_gw_odds') {
+        const gw = db.giveaways.data[interaction.message.id];
+        if (!gw) return interaction.reply({ content: '❌ Giveaway data not found.', flags: MessageFlags.Ephemeral });
+        const entriesObj = normalizeEntries(gw.entries);
+        const userTickets = entriesObj[interaction.user.id] || 0;
+        const totalTickets = Object.values(entriesObj).reduce((a, b) => a + b, 0);
+        const participants = Object.keys(entriesObj).length;
+        if (userTickets === 0) {
+            return interaction.reply({ content: `📊 **Not Entered Yet:** There are currently **${totalTickets} tickets** across **${participants} participant(s)**. Click **Enter Giveaway** to join!`, flags: MessageFlags.Ephemeral });
+        }
+        const singleDrawPct = totalTickets > 0 ? (userTickets / totalTickets) * 100 : 0;
+        return interaction.reply({ content: `📊 **Your Giveaway Odds:** You hold **${userTickets} / ${totalTickets} tickets** across **${participants} participant(s)** (~**${singleDrawPct.toFixed(1)}%** per draw, **${gw.winnersCount}** winner slot(s)).`, flags: MessageFlags.Ephemeral });
     }
 
     if (interaction.customId === 'btn_gw_enter') {
         const gw = db.giveaways.data[interaction.message.id];
         if (!gw || gw.ended) return interaction.reply({ content: '❌ This giveaway has ended or no longer exists.', flags: MessageFlags.Ephemeral });
         if (gw.status === 'pending') return interaction.reply({ content: '⏳ This giveaway has not started yet!', flags: MessageFlags.Ephemeral });
-        const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
-        if (!member) {
-            return interaction.reply({ content: '❌ Could not verify your server membership. Please try again.', flags: MessageFlags.Ephemeral });
-        }
-        if (gw.blacklistedRoles.length > 0 && gw.blacklistedRoles.some(r => member.roles.cache.has(r))) {
-            return interaction.reply({ content: '⛔ **Entry Denied:** You have a blacklisted role.', flags: MessageFlags.Ephemeral });
-        }
-        if (gw.eligibleRoles.length > 0 && !gw.eligibleRoles.some(r => member.roles.cache.has(r))) {
-            return interaction.reply({ content: '❌ **Entry Denied:** You do not have the required roles.', flags: MessageFlags.Ephemeral });
-        }
+        if (gw.paused) return interaction.reply({ content: '⏸️ This giveaway is currently paused.', flags: MessageFlags.Ephemeral });
 
-        gw.entries = normalizeEntries(gw.entries);
-        let highestRoleName = 'None';
-        let currentTickets = 1;
-
-        if (process.env.ROLE_VIP && member.roles.cache.has(process.env.ROLE_VIP)) { currentTickets = 5; highestRoleName = 'VIP'; }
-        else if (process.env.ROLE_SUBSCRIBER && member.roles.cache.has(process.env.ROLE_SUBSCRIBER)) { currentTickets = 4; highestRoleName = 'Subscriber'; }
-        else if (constants.ROLE_TWITCH_REGULAR && member.roles.cache.has(constants.ROLE_TWITCH_REGULAR)) { currentTickets = 3; highestRoleName = 'Twitch Regular'; }
-        else if (process.env.ROLE_FOLLOWER && member.roles.cache.has(process.env.ROLE_FOLLOWER)) { currentTickets = 2; highestRoleName = 'Follower'; }
-
-        if (!db.userProfiles.data[interaction.user.id]) {
-            db.userProfiles.data[interaction.user.id] = { giveawaysEntered: 0, giveawaysWon: 0 };
+        const entryKey = `${interaction.message.id}:${interaction.user.id}`;
+        if (inFlightEntries.has(entryKey)) {
+            return interaction.reply({ content: '⏳ Processing your previous entry click. Please wait a second!', flags: MessageFlags.Ephemeral });
         }
-
-        const previousTickets = gw.entries[interaction.user.id] || 0;
-        if (previousTickets === 0) {
-            db.userProfiles.data[interaction.user.id].giveawaysEntered = (db.userProfiles.data[interaction.user.id].giveawaysEntered || 0) + 1;
-            db.userProfiles.save();
-        }
-
-        if (previousTickets > 0) {
-            if (currentTickets > previousTickets) {
-                gw.entries[interaction.user.id] = currentTickets;
-                db.giveaways.save();
-                updateGiveawayLiveEmbed(interaction, gw);
-                return interaction.reply({ content: `✅ **Entries Upgraded!** Upgraded from ${previousTickets} to **${currentTickets} entries**!`, flags: MessageFlags.Ephemeral });
+        inFlightEntries.add(entryKey);
+        try {
+            if (gw.requireLinkedTwitch && !db.userMappings.data[interaction.user.id]) {
+                return interaction.reply({ content: '🔒 **Linked Twitch Required:** This giveaway has Anti-Alt Lock enabled. Link your Twitch account first using `/link` (or the **Sync Roles** button), then click Enter again!', flags: MessageFlags.Ephemeral });
             }
-            return interaction.reply({ content: `⚠️ **Already Entered:** You have **${previousTickets} entries**.\n*-# Tip: If you subbed on Twitch, run /sync-roles then click Enter again!*`, flags: MessageFlags.Ephemeral });
-        }
 
-        gw.entries[interaction.user.id] = currentTickets;
-        db.giveaways.save();
-        updateGiveawayLiveEmbed(interaction, gw);
-        await interaction.reply({ content: `🎉 **Successfully entered!** Your highest role is **${highestRoleName}**, granting you **${currentTickets} entry ticket(s)**!`, flags: MessageFlags.Ephemeral });
-        return true;
+            const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+            if (!member) {
+                return interaction.reply({ content: '❌ Could not verify your server membership. Please try again.', flags: MessageFlags.Ephemeral });
+            }
+            if (gw.ended || gw.paused) {
+                return interaction.reply({ content: gw.ended ? '❌ This giveaway just ended!' : '⏸️ This giveaway was just paused.', flags: MessageFlags.Ephemeral });
+            }
+            if (gw.blacklistedRoles.length > 0 && gw.blacklistedRoles.some(r => member.roles.cache.has(r))) {
+                return interaction.reply({ content: '⛔ **Entry Denied:** You have a blacklisted role.', flags: MessageFlags.Ephemeral });
+            }
+            if (gw.eligibleRoles.length > 0 && !gw.eligibleRoles.some(r => member.roles.cache.has(r))) {
+                return interaction.reply({ content: '❌ **Entry Denied:** You do not have the required roles.', flags: MessageFlags.Ephemeral });
+            }
+
+            gw.entries = normalizeEntries(gw.entries);
+            let highestRoleName = 'None';
+            let currentTickets = 1;
+
+            if (process.env.ROLE_VIP && member.roles.cache.has(process.env.ROLE_VIP)) { currentTickets = 5; highestRoleName = 'VIP'; }
+            else if (process.env.ROLE_SUBSCRIBER && member.roles.cache.has(process.env.ROLE_SUBSCRIBER)) { currentTickets = 4; highestRoleName = 'Subscriber'; }
+            else if (constants.ROLE_TWITCH_REGULAR && member.roles.cache.has(constants.ROLE_TWITCH_REGULAR)) { currentTickets = 3; highestRoleName = 'Twitch Regular'; }
+            else if (process.env.ROLE_FOLLOWER && member.roles.cache.has(process.env.ROLE_FOLLOWER)) { currentTickets = 2; highestRoleName = 'Follower'; }
+
+            if (!db.userProfiles.data[interaction.user.id]) {
+                db.userProfiles.data[interaction.user.id] = { giveawaysEntered: 0, giveawaysWon: 0 };
+            }
+
+            const previousTickets = gw.entries[interaction.user.id] || 0;
+            if (previousTickets === 0) {
+                db.userProfiles.data[interaction.user.id].giveawaysEntered = (db.userProfiles.data[interaction.user.id].giveawaysEntered || 0) + 1;
+                db.userProfiles.save();
+            }
+
+            if (previousTickets > 0) {
+                if (currentTickets > previousTickets) {
+                    gw.entries[interaction.user.id] = currentTickets;
+                    db.giveaways.save();
+                    updateGiveawayLiveEmbed(interaction, gw);
+                    return interaction.reply({ content: `✅ **Entries Upgraded!** Upgraded from ${previousTickets} to **${currentTickets} entries**!`, flags: MessageFlags.Ephemeral });
+                }
+                return interaction.reply({ content: `⚠️ **Already Entered:** You have **${previousTickets} entries**.\n*-# Tip: If you subbed on Twitch, run /sync-roles then click Enter again!*`, flags: MessageFlags.Ephemeral });
+            }
+
+            gw.entries[interaction.user.id] = currentTickets;
+            db.giveaways.save();
+            updateGiveawayLiveEmbed(interaction, gw);
+            await interaction.reply({ content: `🎉 **Successfully entered!** Your highest role is **${highestRoleName}**, granting you **${currentTickets} entry ticket(s)**!`, flags: MessageFlags.Ephemeral });
+            return true;
+        } finally {
+            inFlightEntries.delete(entryKey);
+        }
     }
 
     if (interaction.customId === 'btn_gw_leave') {

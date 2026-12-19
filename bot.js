@@ -152,7 +152,13 @@ const commands = [
         .addSubcommand(sub => sub.setName('add-global').setDescription('Add a timer to global rotation.').addStringOption(opt => opt.setName('message').setDescription('Message').setRequired(true)))
         .addSubcommand(sub => sub.setName('add-independent').setDescription('Add an independent timer.').addStringOption(opt => opt.setName('message').setDescription('Message').setRequired(true)).addIntegerOption(opt => opt.setName('interval').setDescription('Interval in mins').setRequired(true)))
         .addSubcommand(sub => sub.setName('delete').setDescription('Delete a timer.').addStringOption(opt => opt.setName('type').setDescription('Timer type').setRequired(true).addChoices({ name: 'Global', value: 'global' }, { name: 'Independent', value: 'independent' })).addIntegerOption(opt => opt.setName('index').setDescription('List index (1-based)').setRequired(true)))
-        .addSubcommand(sub => sub.setName('list').setDescription('List all Twitch timers.'))
+        .addSubcommand(sub => sub.setName('list').setDescription('List all Twitch timers.')),
+    new SlashCommandBuilder().setName('tickets-active').setDescription('Staff: List all currently open support tickets and claim status.'),
+    new SlashCommandBuilder().setName('giveaway-pause').setDescription('Mod/Admin: Pause an active giveaway.').addStringOption(opt => opt.setName('message_id').setDescription('Giveaway Message ID').setRequired(true)),
+    new SlashCommandBuilder().setName('giveaway-resume').setDescription('Mod/Admin: Resume a paused giveaway and extend end time.').addStringOption(opt => opt.setName('message_id').setDescription('Giveaway Message ID').setRequired(true)),
+    new SlashCommandBuilder().setName('queue-board').setDescription('Mod/Admin: Post and pin a live auto-updating Discord Queue Board.').addChannelOption(opt => opt.setName('channel').setDescription('Channel to post board in (defaults to current)').setRequired(false)).addChannelOption(opt => opt.setName('voice_channel').setDescription('Optional lobby Voice Channel for Ready-Check badges').setRequired(false)),
+    new SlashCommandBuilder().setName('spawn-schedule-board').setDescription('Admin: Post and pin an auto-updating local-timezone schedule card.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('channel').setDescription('Channel to post schedule card in (defaults to current)').setRequired(false)),
+    new SlashCommandBuilder().setName('spawn-notif-menu').setDescription('Admin: Spawn an opt-in Notification Roles dropdown menu.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('channel').setDescription('Channel to spawn menu in (defaults to current)').setRequired(false)).addRoleOption(opt => opt.setName('stream_role').setDescription('Stream live ping role').setRequired(false)).addRoleOption(opt => opt.setName('giveaway_role').setDescription('Giveaway ping role').setRequired(false)).addRoleOption(opt => opt.setName('extra_role').setDescription('Optional extra notification role').setRequired(false))
 ].map(command => command.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
@@ -193,6 +199,7 @@ client.on('interactionCreate', async interaction => {
             if (await queue.handleDiscordInteraction(interaction)) return;
             if (await adminCommands.handleButton(interaction)) return;
         } else if (interaction.isStringSelectMenu() || interaction.isChannelSelectMenu() || interaction.isRoleSelectMenu()) {
+            if (await roles.handleSelectMenu(interaction)) return;
             if (await giveaways.handleSelectMenu(interaction)) return;
             if (await adminCommands.handleSelectMenu(interaction)) return;
             if (await tickets.handleSelectMenu(interaction)) return;

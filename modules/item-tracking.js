@@ -406,7 +406,7 @@ function handleItemCommands(trigger, args, channel, isMod) {
             const targetUser = targetStr.replace('@', '').toLowerCase();
             const userIds = Object.keys(db.borrows.data.items).filter(k =>
                 (db.borrows.data.items[k].status === 'active' || db.borrows.data.items[k].status === 'inactive') &&
-                db.borrows.data.items[k].recipient.toLowerCase() === targetUser
+                db.borrows.data.items[k].recipient?.toLowerCase() === targetUser
             );
 
             if (userIds.length === 0) {
@@ -477,7 +477,10 @@ function handleItemCommands(trigger, args, channel, isMod) {
 
         const finalizeClearWithoutStat = (id) => {
             const entry = db.borrows.data.items[id];
-            if (entry) entry.status = 'returned';
+            if (entry) {
+                entry.status = 'cleared';
+                entry.counted = false;
+            }
         };
 
         // 1. Clear all items for a specific @user WITHOUT counting stats
@@ -485,7 +488,7 @@ function handleItemCommands(trigger, args, channel, isMod) {
             const targetUser = targetStr.replace('@', '').toLowerCase();
             const userIds = Object.keys(db.borrows.data.items).filter(k =>
                 (db.borrows.data.items[k].status === 'active' || db.borrows.data.items[k].status === 'inactive') &&
-                db.borrows.data.items[k].recipient.toLowerCase() === targetUser
+                db.borrows.data.items[k].recipient?.toLowerCase() === targetUser
             );
 
             if (userIds.length === 0) {

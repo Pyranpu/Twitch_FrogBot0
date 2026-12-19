@@ -11,3 +11,5 @@ data/
 .DS_Store
 Thumbs.db
 .sync_staging/
+deploy.ps1
+cmd key for server.txt

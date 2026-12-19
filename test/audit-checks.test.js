@@ -1213,3 +1213,214 @@ test('FB-015: auto-response cooldowns stay in memory without disk writes and log
         else process.env.CHANNEL_TWITCH_LOGS = origTwitchLogs;
     }
 });
+
+test('FB-016: Twitch API requests enforce 15s Axios timeout', async () => {
+    assert.equal(api.AXIOS_TIMEOUT_MS, 15000);
+    let capturedConfig = null;
+    const prevHandler = axiosMock.getHandler;
+    axiosMock.getHandler = async (url, config) => {
+        capturedConfig = config;
+        return { data: { data: [] } };
+    };
+    try {
+        await api.helixGet('users', { login: 'pyranpu' });
+        assert.equal(capturedConfig?.timeout, 15000);
+    } finally {
+        axiosMock.getHandler = prevHandler;
+    }
+});
+
+test('FB-017 & FB-025: ticket description clamps to 4096 chars, orphaned channels are deleted on send failure, and Claim/Active work', async () => {
+    const clamped = tickets.formatTicketDescription('Subject', 'A'.repeat(200), 'Details', 'B'.repeat(5000));
+    assert.ok(clamped.length <= 4096, 'Ticket description must never exceed 4096 chars');
+
+    let deletedOrphan = false;
+    tickets.init({
+        client: { user: { id: 'bot-1' }, users: { fetch: async () => null }, channels: { fetch: async () => null } },
+        state: {}
+    });
+    const modalReplies = [];
+    await tickets.handleModal({
+        customId: 'modal_ticket_support',
+        user: { id: 'u-1', tag: 'u#0001', username: 'u', displayAvatarURL: () => 'a.png' },
+        channel: { parentId: 'cat-1' },
+        fields: { getTextInputValue: () => 'test' },
+        guild: {
+            roles: { everyone: { id: 'ev' }, cache: new Map() },
+            channels: {
+                create: async (opts) => ({
+                    id: 'orphan-ch',
+                    name: opts.name,
+                    send: async () => { throw new Error('Discord embed failure'); },
+                    delete: async () => { deletedOrphan = true; }
+                })
+            }
+        },
+        deferReply: async () => {},
+        editReply: async (p) => modalReplies.push(p)
+    });
+    assert.equal(deletedOrphan, true, 'Orphaned ticket channel must be deleted when welcome send fails');
+
+    let topicUpdated = null;
+    let claimUpdated = null;
+    const staffMember = { permissions: { has: () => true }, roles: { cache: new Map() } };
+    await tickets.handleButton({
+        customId: 'btn_ticket_claim',
+        user: { id: 'staff-42' },
+        member: staffMember,
+        channel: {
+            name: 'ticket-support-0001',
+            topic: 'Ticket Opener: 123456789012345678',
+            setTopic: async (t) => { topicUpdated = t; }
+        },
+        message: { embeds: [{ title: 'Ticket', fields: [{ name: 'Assigned Staff', value: 'Unclaimed' }] }] },
+        update: async (p) => { claimUpdated = p; }
+    });
+    assert.match(topicUpdated, /Claimed By: staff-42/);
+    assert.ok(claimUpdated && claimUpdated.embeds.length === 1);
+});
+
+test('FB-018 & FB-023: queue whisperChat uses Discord DM for linked users and falls back to Twitch chat', async () => {
+    const dmSent = [];
+    const chatSent = [];
+    db.twitchNames.data['disc-q1'] = 'linkedplayer';
+    queue.init({
+        client: {
+            users: {
+                fetch: async (id) => id === 'disc-q1' ? { send: async (m) => dmSent.push(m) } : null
+            }
+        },
+        state: {
+            cachedBroadcasterProfile: { login: 'pyranpu' },
+            twitchChatClient: {
+                say: async (ch, msg) => chatSent.push({ ch, msg }),
+                whisper: () => { throw new Error('Deprecated IRC whisper must not be called'); }
+            }
+        }
+    });
+    try {
+        await queue.whisperChat('linkedplayer', 'Lobby code: FROG');
+        assert.equal(dmSent.length, 1);
+        assert.match(dmSent[0], /Lobby code: FROG/);
+
+        await queue.whisperChat('unlinkedplayer', 'You are next up!');
+        assert.equal(chatSent.length, 1);
+        assert.match(chatSent[0].msg, /@unlinkedplayer You are next up!/);
+    } finally {
+        delete db.twitchNames.data['disc-q1'];
+    }
+});
+
+test('FB-019 & FB-026: giveaway 1-click Linked Twitch lock, race guard, My Odds, and pause/resume', async () => {
+    const state = { giveawayBuilders: new Map() };
+    giveaways.init({ client: { channels: { fetch: async () => null } }, state });
+
+    // 1. Toggle requireLinkedTwitch in builder
+    state.giveawayBuilders.set('admin-1', {
+        prize: 'Nitro', quantity: 1, winners: 1, durationHours: 24, startInHours: 0,
+        description: 'Win!', channelId: 'ch-1', eligibleRoles: [], blacklistedRoles: [],
+        requireLinkedTwitch: false, hostId: 'admin-1', awardRoles: [], awardDurationHours: 0,
+        imageUrl: '', customPing: '', createdAt: Date.now()
+    });
+    let togglePayload = null;
+    await giveaways.handleButton({
+        customId: 'btn_gw_toggle_twitch_lock',
+        user: { id: 'admin-1' },
+        update: async (p) => { togglePayload = p; }
+    });
+    assert.equal(state.giveawayBuilders.get('admin-1').requireLinkedTwitch, true);
+    assert.ok(togglePayload);
+
+    // 2. Unlinked user blocked when requireLinkedTwitch is true
+    db.giveaways.data['gw-lock-1'] = {
+        channelId: 'ch-1', prize: 'Nitro', description: 'Win!', quantity: 1, winnersCount: 1,
+        startTime: Date.now() - 1000, endTime: Date.now() + 60000, status: 'active', paused: false,
+        requireLinkedTwitch: true, eligibleRoles: [], blacklistedRoles: [],
+        entries: { 'disc-existing': 2 }, pastWinners: [], ended: false, hostId: 'admin-1', awardRoles: []
+    };
+    const lockReplies = [];
+    await giveaways.handleButton({
+        customId: 'btn_gw_enter',
+        user: { id: 'disc-unlinked' },
+        message: { id: 'gw-lock-1', embeds: [] },
+        guild: { members: { fetch: async () => ({ roles: { cache: new Map() } }) } },
+        reply: async (p) => lockReplies.push(p)
+    });
+    assert.match(lockReplies[0].content, /Linked Twitch Required/);
+
+    // 3. My Odds reports ticket share
+    const oddsReplies = [];
+    await giveaways.handleButton({
+        customId: 'btn_gw_odds',
+        user: { id: 'disc-existing' },
+        message: { id: 'gw-lock-1' },
+        reply: async (p) => oddsReplies.push(p)
+    });
+    assert.match(oddsReplies[0].content, /2 \/ 2 tickets/);
+
+    // 4. Pause & Resume extends endTime
+    const prevEnd = db.giveaways.data['gw-lock-1'].endTime;
+    const pauseReplies = [];
+    await giveaways.handleSlashCommand({
+        commandName: 'giveaway-pause',
+        user: { id: 'admin-1' },
+        member: { permissions: { has: () => true }, roles: { cache: new Map() } },
+        options: { getString: () => 'gw-lock-1' },
+        guild: { channels: { fetch: async () => null } },
+        reply: async (p) => pauseReplies.push(p)
+    });
+    assert.equal(db.giveaways.data['gw-lock-1'].paused, true);
+    db.giveaways.data['gw-lock-1'].pausedAt = Date.now() - 5000;
+    await giveaways.handleSlashCommand({
+        commandName: 'giveaway-resume',
+        user: { id: 'admin-1' },
+        member: { permissions: { has: () => true }, roles: { cache: new Map() } },
+        options: { getString: () => 'gw-lock-1' },
+        guild: { channels: { fetch: async () => null } },
+        reply: async () => {}
+    });
+    assert.equal(db.giveaways.data['gw-lock-1'].paused, false);
+    assert.ok(db.giveaways.data['gw-lock-1'].endTime >= prevEnd + 4500);
+    delete db.giveaways.data['gw-lock-1'];
+});
+
+test('FB-021 & FB-024: schedule board formats Discord dynamic timestamps and flips to LIVE NOW', () => {
+    const start = new Date(Date.now() + 3600 * 1000);
+    scheduleSync.init({ client: {}, state: { isStreamLive: false, cachedBroadcasterProfile: { login: 'pyranpu' } } });
+    const offlineEmbed = scheduleSync.buildScheduleBoardEmbed([{ name: 'Cozy Stream', category: 'Minecraft', startTime: start }]);
+    const offDesc = offlineEmbed.data?.description || offlineEmbed.description || '';
+    assert.match(offDesc, /<t:\d+:F>/);
+    assert.match(offDesc, /<t:\d+:R>/);
+
+    scheduleSync.init({ client: {}, state: { isStreamLive: true, cachedBroadcasterProfile: { login: 'pyranpu' } } });
+    const liveEmbed = scheduleSync.buildScheduleBoardEmbed([]);
+    assert.match(liveEmbed.data?.title || liveEmbed.title || '', /LIVE NOW/);
+});
+
+test('FB-022: blocks prototype-pollution keys and handles malformed borrow rows without crashing', async () => {
+    const protoReplies = [];
+    await adminCommands.handleSlashCommand({
+        commandName: 'custom-command',
+        user: { id: 'admin-1' },
+        options: {
+            getSubcommand: () => 'create',
+            getString: (k) => (k === 'trigger' ? '__proto__' : 'evil')
+        },
+        reply: async (p) => protoReplies.push(p)
+    });
+    assert.match(protoReplies[0].content, /Invalid command trigger/);
+
+    // Malformed borrow row without recipient must not throw on !return @user
+    const sent = [];
+    itemTracking.init({
+        state: { twitchChatClient: { say: (c, m) => { sent.push(m); return Promise.resolve(); } } }
+    });
+    db.borrows.data.items[9999] = { item: 'GlitchedSword', status: 'active' };
+    try {
+        const handled = itemTracking.handleItemCommands('!return', ['!return', '@someone'], '#pyranpu', true);
+        assert.equal(handled, true);
+        assert.match(sent[0], /no active or pending items/);
+    } finally {
+        delete db.borrows.data.items[9999];
+    }
+});

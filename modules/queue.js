@@ -28,11 +28,114 @@ function sendChat(channel, message) {
     }
 }
 
-// shortcut: tmi.js IRC whispers are deprecated by Twitch, upgrade to Helix POST /whispers when user:manage:whispers scope is added
-function whisperChat(username, message) {
-    if (ctx && ctx.state && ctx.state.twitchChatClient) {
-        return ctx.state.twitchChatClient.whisper(username, message).catch(e => console.error('Whisper failed:', e.message));
+// FB-018: Replaced deprecated tmi.js IRC whispers with Discord DM -> optional Helix POST /whispers -> Twitch chat fallback
+async function whisperChat(username, message, fallbackChannel = null) {
+    if (!username || !message) return false;
+    const cleanName = String(username).replace(/^@/, '').toLowerCase();
+
+    // 1. Try Discord DM if the Twitch user is linked
+    try {
+        const discordId = Object.keys(db.twitchNames.data || {}).find(
+            dId => String(db.twitchNames.data[dId] || '').toLowerCase() === cleanName
+        );
+        if (discordId && ctx?.client?.users?.fetch) {
+            const user = await ctx.client.users.fetch(discordId).catch(() => null);
+            if (user) {
+                await user.send(`🐸 **FrogBot Queue Notice:**\n${message}`);
+                return true;
+            }
+        }
+    } catch (_) {}
+
+    // 2. Try Twitch Helix POST /whispers if explicitly enabled (requires user:manage:whispers scope)
+    if (process.env.TWITCH_WHISPERS_ENABLED === 'true' && process.env.TWITCH_BROADCASTER_ID && typeof api.helixPost === 'function') {
+        try {
+            const userRes = await api.helixGet('users', { login: cleanName });
+            const toUserId = userRes.data?.data?.[0]?.id;
+            if (toUserId) {
+                await api.helixPost('whispers', { message: String(message).slice(0, 500) }, {
+                    from_user_id: process.env.TWITCH_BROADCASTER_ID,
+                    to_user_id: toUserId
+                });
+                return true;
+            }
+        } catch (e) {
+            console.error('Helix whisper failed:', e.message || e);
+        }
     }
+
+    // 3. Fallback: concise Twitch chat mention so the viewer still sees the notice
+    const targetChannel = fallbackChannel || (ctx?.state?.cachedBroadcasterProfile?.login ? `#${ctx.state.cachedBroadcasterProfile.login}` : null);
+    if (targetChannel) {
+        const shortMsg = String(message).replace(/\s+/g, ' ').slice(0, 380);
+        await sendChat(targetChannel, `@${cleanName} ${shortMsg}`);
+        return true;
+    }
+    return false;
+}
+
+let queueBoardTimer = null;
+
+async function getVoiceReadyBadge(twitchUsername, guild) {
+    const vcId = db.queue.data.lobbyVoiceChannelId;
+    if (!vcId || !guild) return '';
+    const cleanName = String(twitchUsername || '').toLowerCase();
+    const discordId = Object.keys(db.twitchNames.data || {}).find(
+        dId => String(db.twitchNames.data[dId] || '').toLowerCase() === cleanName
+    );
+    if (!discordId) return ' `⏳ Unlinked`';
+    const vc = await guild.channels.fetch(vcId).catch(() => null);
+    if (!vc || !vc.members) return '';
+    return vc.members.has(discordId) ? ' `🎙️ In Voice`' : ' `⏳ Waiting`';
+}
+
+async function buildQueueBoardEmbed(guild) {
+    const q = db.queue.data;
+    const modeLabel = q.lobbyMode ? 'Lobby Mode' : q.randomMode ? 'Random Mode' : q.priorityMode ? 'Priority Mode' : 'Standard Queue';
+    const statusLabel = q.isOpen ? '🟢 OPEN' : '🔴 CLOSED';
+    const list = q.list || [];
+    const lines = [];
+    for (let i = 0; i < Math.min(list.length, 20); i++) {
+        const u = list[i];
+        const tierBadge = u.score >= 6 ? '💎 ' : u.score === 5 ? '🎟️ ' : '';
+        const vcBadge = await getVoiceReadyBadge(u.username, guild);
+        lines.push(`**${i + 1}.** ${tierBadge}${u.username}${vcBadge}`);
+    }
+    const lastDrawn = Array.isArray(q.lastDrawn) && q.lastDrawn.length > 0
+        ? (await Promise.all(q.lastDrawn.map(async name => `${name}${await getVoiceReadyBadge(name, guild)}`))).join('\n')
+        : null;
+
+    const embed = new EmbedBuilder()
+        .setColor(q.isOpen ? '#a8d64d' : '#e74c3c')
+        .setTitle(`🎮 Live Viewer Queue (${statusLabel})`)
+        .setDescription(lines.length > 0 ? lines.join('\n') : '*The queue is currently empty. Type `!join` in Twitch chat!*')
+        .addFields(
+            { name: 'Mode', value: modeLabel, inline: true },
+            { name: 'Waiting', value: `${list.length} player(s)`, inline: true },
+            ...(q.lobbyVoiceChannelId ? [{ name: 'Lobby Voice', value: `<#${q.lobbyVoiceChannelId}>`, inline: true }] : []),
+            ...(lastDrawn ? [{ name: '🎲 Last Drawn / Active Lobby', value: lastDrawn.slice(0, 1024) }] : [])
+        )
+        .setFooter({ text: 'Auto-updates live • FrogBot Queue' })
+        .setTimestamp();
+    return embed;
+}
+
+function scheduleQueueBoardUpdate(debounceMs = 2000) {
+    if (!db.queue.data.boardChannelId || !db.queue.data.boardMessageId || !ctx?.client) return;
+    if (queueBoardTimer) clearTimeout(queueBoardTimer);
+    queueBoardTimer = setTimeout(async () => {
+        queueBoardTimer = null;
+        try {
+            const guild = await ctx.client.guilds.fetch(process.env.DISCORD_GUILD_ID).catch(() => null);
+            const ch = await ctx.client.channels.fetch(db.queue.data.boardChannelId).catch(() => null);
+            if (!ch) return;
+            const msg = await ch.messages.fetch(db.queue.data.boardMessageId).catch(() => null);
+            if (!msg) return;
+            const embed = await buildQueueBoardEmbed(guild);
+            await msg.edit({ embeds: [embed] }).catch(() => {});
+        } catch (_) {}
+    }, debounceMs);
+    if (typeof queueBoardTimer.unref === 'function') queueBoardTimer.unref();
 }
 
 function parseItems(str) {
@@ -67,6 +170,7 @@ function fisherYatesShuffle(arr, rng = Math.random) {
 function sortQueue() {
     if (db.queue.data.randomMode || db.queue.data.lobbyMode) {
         db.queue.save();
+        scheduleQueueBoardUpdate();
         return;
     }
 
@@ -86,6 +190,7 @@ function sortQueue() {
         return a.timestamp - b.timestamp;
     });
     db.queue.save();
+    scheduleQueueBoardUpdate();
 }
 
 function toggleQueueSetting(setting, actorLabel = 'mod') {
@@ -742,8 +847,10 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
             }
         })().catch(() => {});
 
+        db.queue.data.lastDrawn = winners.map(w => w.username);
         db.queue.data.list = retainedGuaranteed;
         db.queue.save();
+        scheduleQueueBoardUpdate();
         return true;
     }
 
@@ -950,6 +1057,24 @@ async function handleDiscordInteraction(interaction) {
             await interaction.reply({ ...buildQueueSettingsPayload(), flags: MessageFlags.Ephemeral });
             return true;
         }
+
+        if (interaction.commandName === 'queue-board') {
+            if (!isQueueMod(interaction)) {
+                await interaction.reply({ content: '❌ You must be an Administrator or Moderator.', flags: MessageFlags.Ephemeral });
+                return true;
+            }
+            const targetChannel = interaction.options.getChannel('channel') || interaction.channel;
+            const voiceChannel = interaction.options.getChannel('voice_channel');
+            if (voiceChannel) db.queue.data.lobbyVoiceChannelId = voiceChannel.id;
+            const embed = await buildQueueBoardEmbed(interaction.guild);
+            const msg = await targetChannel.send({ embeds: [embed] });
+            await msg.pin().catch(() => {});
+            db.queue.data.boardChannelId = targetChannel.id;
+            db.queue.data.boardMessageId = msg.id;
+            db.queue.save();
+            await interaction.reply({ content: `✅ Live Queue Board posted and pinned in <#${targetChannel.id}>${voiceChannel ? ` (Voice Ready-Check: <#${voiceChannel.id}>)` : ''}!`, flags: MessageFlags.Ephemeral });
+            return true;
+        }
     }
 
     return false;
@@ -957,8 +1082,10 @@ async function handleDiscordInteraction(interaction) {
 
 module.exports = {
     init,
+    whisperChat,
     fisherYatesShuffle,
     sortQueue,
+    scheduleQueueBoardUpdate,
     processQueueAFK,
     handleJoin,
     handleLeave,
