@@ -832,3 +832,72 @@ test('item-tracking (FB-009): guards !confirm against deleted items, preserves t
     assert.equal(db.borrows.data.items[10].status, 'returned');
     assert.ok(sent.some(m => m.msg.includes('1 stale/deleted item(s) skipped')));
 });
+
+test('twitch-chat (FB-010): !usepass re-resolves queue index post-await and blocks double-redemption', async () => {
+    const tmiClient = tmiInstances[tmiInstances.length - 1];
+    assert.ok(tmiClient, 'Expected active TmiClientStub from prior twitch-chat init');
+
+    let removeCalls = 0;
+    let releaseRemove;
+    const removeGate = new Promise(resolve => { releaseRemove = resolve; });
+
+    db.userMappings.data['d-passer'] = 'u-passer';
+    db.queue.data.isOpen = true;
+    db.queue.data.itemWarn = false;
+    db.queue.data.list = [
+        { username: 'frontuser', userId: 'u-front', items: ['A'], score: 1, isDonator: false, isPass: false, timestamp: 1000 },
+        { username: 'passer', userId: 'u-passer', items: ['B'], score: 1, isDonator: false, isPass: false, timestamp: 2000 },
+        { username: 'otheruser', userId: 'u-other', items: ['C'], score: 1, isDonator: false, isPass: false, timestamp: 3000 }
+    ];
+
+    const state = {
+        cachedBroadcasterProfile: { login: 'pyranpu' },
+        twitchChatClient: tmiClient,
+        recentChatMessages: 0
+    };
+    const mockClient = {
+        user: { id: 'bot-1' },
+        channels: { fetch: async () => null },
+        guilds: {
+            fetch: async () => ({
+                members: {
+                    fetch: async () => ({
+                        roles: {
+                            cache: new Set([constants.ROLE_SKIPPASS]),
+                            remove: async () => {
+                                removeCalls++;
+                                // Mutate queue mid-await (simulate !next removing frontuser while Discord API is pending)
+                                db.queue.data.list.shift();
+                                await removeGate;
+                            }
+                        }
+                    })
+                }
+            })
+        }
+    };
+    twitchChat.init({ client: mockClient, state }, { queue });
+
+    tmiClient.sent = [];
+    // Fire two concurrent !usepass messages from the same user
+    tmiClient.emit('message', '#pyranpu', { username: 'passer', 'user-id': 'u-passer', badges: {} }, '!usepass', false);
+    tmiClient.emit('message', '#pyranpu', { username: 'passer', 'user-id': 'u-passer', badges: {} }, '!usepass', false);
+    await new Promise(r => setTimeout(r, 15));
+    releaseRemove();
+    await new Promise(r => setTimeout(r, 25));
+
+    assert.equal(removeCalls, 1, 'In-flight lock must prevent concurrent double role removal');
+    const passerEntry = db.queue.data.list.find(u => u.username === 'passer');
+    const otherEntry = db.queue.data.list.find(u => u.username === 'otheruser');
+    assert.ok(passerEntry && passerEntry.isPass && passerEntry.score === 5, 'passer must be boosted even after queue shifted');
+    assert.ok(otherEntry && !otherEntry.isPass && otherEntry.score === 1, 'otheruser must not be corrupted by stale qIdx');
+
+    // Subsequent !usepass when already holding active SkipPass is rejected without removing role (use mod trigger to bypass viewer cooldown)
+    tmiClient.sent = [];
+    tmiClient.emit('message', '#pyranpu', { username: 'moduser', 'user-id': 'u-mod', mod: true, badges: { moderator: '1' } }, '!usepass @passer', false);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(removeCalls, 1, 'Second !usepass must not call roles.remove');
+    assert.ok(tmiClient.sent.some(m => m.msg.includes('already has an active SkipPass')));
+
+    twitchChat.flushChatStats();
+});

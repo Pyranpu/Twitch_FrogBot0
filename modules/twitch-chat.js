@@ -16,6 +16,7 @@ let chatStatsDirty = false;
 const processedTwitchMsgIds = new Set();
 const activeLurkers = new Set();
 const userCommandCooldowns = new Map();
+const inFlightUsePass = new Set();
 
 function scheduleChatStatsSave() {
     chatStatsDirty = true;
@@ -662,6 +663,11 @@ function attachChatEventHandlers() {
                     return;
                 }
 
+                const passLockKey = targetId || targetName;
+                if (inFlightUsePass.has(passLockKey)) {
+                    return;
+                }
+
                 const qIdx = db.queue.data.list.findIndex(u => (targetId && u.userId === targetId) || u.username?.toLowerCase() === targetName);
                 if (qIdx === -1 && !db.queue.data.isOpen && !isMod) {
                     if (twitchChatClient) twitchChatClient.say(channel, `⚠️ The ${db.queue.data.lobbyMode ? 'lobby' : 'queue'} is currently closed. Your SkipPass was not consumed.`).catch(() => {});
@@ -671,19 +677,26 @@ function attachChatEventHandlers() {
                     if (twitchChatClient) twitchChatClient.say(channel, `⚠️ @${targetName} already has Donator Priority in the queue! Your SkipPass was not consumed.`).catch(() => {});
                     return;
                 }
+                if (qIdx !== -1 && (db.queue.data.list[qIdx].isPass || db.queue.data.list[qIdx].score >= 5)) {
+                    if (twitchChatClient) twitchChatClient.say(channel, `⚠️ @${targetName} already has an active SkipPass in the queue! Your SkipPass was not consumed.`).catch(() => {});
+                    return;
+                }
 
+                inFlightUsePass.add(passLockKey);
                 try {
                     const guild = await ctx.client.guilds.fetch(process.env.DISCORD_GUILD_ID);
                     const member = await guild.members.fetch(discordId);
                     if (member.roles.cache.has(constants.ROLE_SKIPPASS)) {
                         await member.roles.remove(constants.ROLE_SKIPPASS);
 
+                        // Re-resolve queue index post-await so concurrent queue mutations cannot corrupt another user
+                        const liveQIdx = db.queue.data.list.findIndex(u => (targetId && u.userId === targetId) || u.username?.toLowerCase() === targetName);
                         let passUser;
-                        if (qIdx !== -1) {
-                            passUser = db.queue.data.list[qIdx];
+                        if (liveQIdx !== -1) {
+                            passUser = db.queue.data.list[liveQIdx];
                             passUser.userId = targetId;
                             passUser.username = targetName;
-                            passUser.score = 5;
+                            passUser.score = Math.max(passUser.score || 0, 5);
                             passUser.isPass = true;
                         } else {
                             passUser = { username: targetName, userId: targetId, items: [], score: 5, isDonator: false, isPass: true, timestamp: Date.now(), lastActive: Date.now() };
@@ -704,6 +717,8 @@ function attachChatEventHandlers() {
                     }
                 } catch (e) {
                     if (twitchChatClient) twitchChatClient.say(channel, `❌ Error accessing @${targetName}'s Discord profile.`).catch(() => {});
+                } finally {
+                    inFlightUsePass.delete(passLockKey);
                 }
                 return;
             }
