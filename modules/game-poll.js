@@ -206,7 +206,7 @@ async function handleStreamEnded(endedTitle = '', endedGame = '') {
         try {
             const ch = await ctx.client.channels.fetch(channelId).catch(() => null);
             if (ch) {
-                await ch.send('🎮 That Variety stream just wrapped up! The **Community Game Poll** above has been reset and is now open for the next stream - click **Submit a Game** to pitch an idea (up to 5 games) and vote!').catch(() => {});
+                await ch.send(`🎮 That Variety stream just wrapped up! The **Community Game Poll** above has been reset and is now open for the next stream - browse my Steam library & discuss ideas in <#${constants.GAME_SUGGESTIONS_THREAD_ID}>, then click **Submit a Game** (up to 5 games) and vote!`).catch(() => {});
             }
         } catch (_) {}
     }
@@ -223,7 +223,7 @@ function buildGamePollPayload() {
     const displayName = profile.displayName || profile.login || 'Pyranpu';
     const streamUrl = profile.login ? `https://twitch.tv/${profile.login}` : undefined;
 
-    const header = `Submit a game idea for upcoming Variety Chill Game Streams, then vote on what we should play next! Up to **${MAX_POLL_GAMES} games** per poll (**1 submission per person**).`;
+    const header = `Submit a game idea for upcoming Variety Chill Game Streams, then vote on what we should play next! Up to **${MAX_POLL_GAMES} games** per poll (**1 submission per person**).\n💬 Browse my Steam library & discuss ideas in <#${constants.GAME_SUGGESTIONS_THREAD_ID}> (under <#${constants.SUGGESTIONS_FORUM_ID}>) before submitting!`;
     const leaderLine = leader
         ? `\n🏆 **Currently Leading:** **${leader.title}**${db.gamePoll.data.lastAppliedGame === leader.title ? ' *(Synced to Twitch Schedule)*' : ''}`
         : '';
