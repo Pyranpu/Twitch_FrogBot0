@@ -91,15 +91,41 @@ async function sendGiveawayBuilder(interaction, isUpdate = false) {
     else await interaction.reply({ embeds: [embed], components: [row1, row2, row3, row4, row5], flags: MessageFlags.Ephemeral });
 }
 
-function updateGiveawayLiveEmbed(interaction, gw) {
+const BUILDER_TTL_MS = 30 * 60 * 1000;
+const LIVE_EMBED_DEBOUNCE_MS = 2500;
+const liveEmbedTimers = new Map();
+
+function pruneGiveawayBuilders(now = Date.now()) {
+    const builders = ctx?.state?.giveawayBuilders;
+    if (!builders) return;
+    for (const [userId, state] of builders.entries()) {
+        if (state && typeof state.createdAt === 'number' && (now - state.createdAt) > BUILDER_TTL_MS) {
+            builders.delete(userId);
+        }
+    }
+}
+
+function updateGiveawayLiveEmbed(interaction, gw, debounceMs = LIVE_EMBED_DEBOUNCE_MS) {
     if (gw.status === 'pending' || !interaction.message?.embeds?.[0]) return;
-    const entriesObj = normalizeEntries(gw.entries);
-    const totalTickets = Object.values(entriesObj).reduce((a, b) => a + b, 0);
-    const participantCount = Object.keys(entriesObj).length;
-    const claimText = getClaimText(gw.awardRoles, false);
-    const newDesc = `${gw.description || 'Enter below for a chance to win!'}\n\n**Winners:** ${gw.winnersCount}\n**Entries:** ${totalTickets} (${participantCount} participants)\n**Ends:** <t:${Math.floor(gw.endTime / 1000)}:R>\n**Hosted by:** <@${gw.hostId}>${claimText}`;
-    const updatedEmbed = EmbedBuilder.from(interaction.message.embeds[0]).setDescription(newDesc);
-    interaction.message.edit({ embeds: [updatedEmbed] }).catch(() => {});
+    const msgId = interaction.message.id || 'default';
+    const existingTimer = liveEmbedTimers.get(msgId);
+    if (existingTimer) clearTimeout(existingTimer);
+
+    const performEdit = () => {
+        liveEmbedTimers.delete(msgId);
+        if (gw.ended || gw.status === 'pending') return;
+        const entriesObj = normalizeEntries(gw.entries);
+        const totalTickets = Object.values(entriesObj).reduce((a, b) => a + b, 0);
+        const participantCount = Object.keys(entriesObj).length;
+        const claimText = getClaimText(gw.awardRoles, false);
+        const newDesc = `${gw.description || 'Enter below for a chance to win!'}\n\n**Winners:** ${gw.winnersCount}\n**Entries:** ${totalTickets} (${participantCount} participants)\n**Ends:** <t:${Math.floor(gw.endTime / 1000)}:R>\n**Hosted by:** <@${gw.hostId}>${claimText}`;
+        const updatedEmbed = EmbedBuilder.from(interaction.message.embeds[0]).setDescription(newDesc);
+        interaction.message.edit({ embeds: [updatedEmbed] }).catch(() => {});
+    };
+
+    const timer = setTimeout(performEdit, debounceMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    liveEmbedTimers.set(msgId, timer);
 }
 
 async function drawWinners(messageId, guild, isReroll = false, adminInteraction = null, rerollAmount = 1) {
@@ -268,6 +294,7 @@ async function processGiveaways() {
 
 async function handleSlashCommand(interaction) {
     if (interaction.commandName === 'giveaway-start') {
+        pruneGiveawayBuilders();
         ctx.state.giveawayBuilders.set(interaction.user.id, {
             prize: 'Mystery Prize',
             quantity: 1,
@@ -282,7 +309,8 @@ async function handleSlashCommand(interaction) {
             awardRoles: [],
             awardDurationHours: 0,
             imageUrl: '',
-            customPing: ''
+            customPing: '',
+            createdAt: Date.now()
         });
         await sendGiveawayBuilder(interaction);
         return true;
@@ -407,7 +435,10 @@ async function handleButton(interaction) {
         const gw = db.giveaways.data[interaction.message.id];
         if (!gw || gw.ended) return interaction.reply({ content: '❌ This giveaway has ended or no longer exists.', flags: MessageFlags.Ephemeral });
         if (gw.status === 'pending') return interaction.reply({ content: '⏳ This giveaway has not started yet!', flags: MessageFlags.Ephemeral });
-        const member = await interaction.guild.members.fetch(interaction.user.id);
+        const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+        if (!member) {
+            return interaction.reply({ content: '❌ Could not verify your server membership. Please try again.', flags: MessageFlags.Ephemeral });
+        }
         if (gw.blacklistedRoles.length > 0 && gw.blacklistedRoles.some(r => member.roles.cache.has(r))) {
             return interaction.reply({ content: '⛔ **Entry Denied:** You have a blacklisted role.', flags: MessageFlags.Ephemeral });
         }
@@ -536,6 +567,8 @@ async function handleSelectMenu(interaction) {
 module.exports = {
     init,
     processGiveaways,
+    pruneGiveawayBuilders,
+    updateGiveawayLiveEmbed,
     handleSlashCommand,
     handleButton,
     handleModal,

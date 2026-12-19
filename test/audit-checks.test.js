@@ -133,6 +133,8 @@ const twitchChat = require('../modules/twitch-chat');
 const streamMonitor = require('../modules/stream-monitor');
 const scheduleSync = require('../modules/schedule-sync');
 const itemTracking = require('../modules/item-tracking');
+const giveaways = require('../modules/giveaways');
+const adminCommands = require('../modules/admin-commands');
 
 test('db: corrupt JSON creates backup, locks writes, retires chests, and never creates repo data/', () => {
     assert.equal(fs.existsSync(path.join(repoRoot, 'data')), false);
@@ -976,4 +978,76 @@ test('web-server & utils (FB-011): Discord OAuth requires single-use CSRF state,
         if (prevSecret === undefined) delete process.env.TWITCH_OAUTH_SECRET;
         else process.env.TWITCH_OAUTH_SECRET = prevSecret;
     }
+});
+
+test('giveaways & admin-commands (FB-012): guards null member fetch, debounces live embed edits, prunes builders, and preserves automessage lastMessageId', async () => {
+    const state = {
+        giveawayBuilders: new Map([['old-user', { createdAt: Date.now() - 40 * 60 * 1000 }]]),
+        automessageBuilders: new Map([['old-admin', { createdAt: Date.now() - 40 * 60 * 1000 }]])
+    };
+    const mockClient = { user: { id: 'bot-1' }, channels: { fetch: async () => null } };
+    giveaways.init({ client: mockClient, state });
+    adminCommands.init({ client: mockClient, state });
+
+    // 1. Builder TTL pruning clears entries older than 30 minutes
+    giveaways.pruneGiveawayBuilders();
+    adminCommands.pruneAutomessageBuilders();
+    assert.equal(state.giveawayBuilders.has('old-user'), false);
+    assert.equal(state.automessageBuilders.has('old-admin'), false);
+
+    // 2. btn_gw_enter handles rejected guild.members.fetch without throwing
+    db.giveaways.data['gw-msg-1'] = {
+        prize: 'Prize', status: 'active', ended: false, winnersCount: 1,
+        endTime: Date.now() + 60000, hostId: 'host-1', entries: {},
+        blacklistedRoles: [], eligibleRoles: [], awardRoles: []
+    };
+    const enterReplies = [];
+    await giveaways.handleButton({
+        customId: 'btn_gw_enter',
+        user: { id: 'u-missing' },
+        message: { id: 'gw-msg-1', embeds: [{}], edit: async () => {} },
+        guild: { members: { fetch: async () => { throw new Error('Unknown Member'); } } },
+        reply: async (p) => enterReplies.push(p)
+    });
+    assert.match(enterReplies[0].content, /Could not verify your server membership/);
+
+    // 3. updateGiveawayLiveEmbed debounces rapid calls into a single edit
+    let editCalls = 0;
+    const fakeInteraction = {
+        message: { id: 'gw-msg-1', embeds: [{}], edit: async () => { editCalls++; } }
+    };
+    giveaways.updateGiveawayLiveEmbed(fakeInteraction, db.giveaways.data['gw-msg-1'], 30);
+    giveaways.updateGiveawayLiveEmbed(fakeInteraction, db.giveaways.data['gw-msg-1'], 30);
+    giveaways.updateGiveawayLiveEmbed(fakeInteraction, db.giveaways.data['gw-msg-1'], 30);
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(editCalls, 1, 'Three rapid updates must coalesce into one message.edit');
+
+    // 4. Automessage launch preserves lastMessageId when updating same name/channel and blocks prototype keys
+    db.automessages.data['Promo'] = { channelId: 'ch-1', lastMessageId: 'prev-msg-99', intervalHours: 6 };
+    state.automessageBuilders.set('admin-1', {
+        name: 'Promo', channelId: 'ch-1', intervalHours: 12, deletePrevious: true,
+        title: 'Updated Promo', titleUrl: '', description: 'Body', color: '#a8d64d',
+        authorName: '', authorIcon: '', thumbnailUrl: '', imageUrl: '', footerText: '', footerIcon: '',
+        createdAt: Date.now()
+    });
+    await adminCommands.handleButton({
+        customId: 'btn_am_launch',
+        user: { id: 'admin-1' },
+        update: async () => {},
+        reply: async () => {}
+    });
+    assert.equal(db.automessages.data['Promo'].lastMessageId, 'prev-msg-99');
+
+    state.automessageBuilders.set('admin-1', {
+        name: '__proto__', channelId: 'ch-1', intervalHours: 12, deletePrevious: false,
+        title: 'Bad', description: 'Bad', createdAt: Date.now()
+    });
+    const badAmReplies = [];
+    await adminCommands.handleButton({
+        customId: 'btn_am_launch',
+        user: { id: 'admin-1' },
+        update: async () => {},
+        reply: async (p) => badAmReplies.push(p)
+    });
+    assert.match(badAmReplies[0].content, /Invalid automessage name/);
 });

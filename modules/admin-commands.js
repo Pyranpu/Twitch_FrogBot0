@@ -15,6 +15,9 @@ const db    = require('../lib/db');
 const api   = require('../lib/twitch-api');
 const utils = require('../lib/utils');
 
+const BUILDER_TTL_MS = 30 * 60 * 1000;
+const FORBIDDEN_AM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 let ctx; // { client, state }
 let _syncUserRoles = null;
 
@@ -23,6 +26,16 @@ function init(_ctx, syncUserRoles = null) {
     _syncUserRoles = syncUserRoles;
     if (!ctx.state.automessageBuilders) {
         ctx.state.automessageBuilders = new Map();
+    }
+}
+
+function pruneAutomessageBuilders(now = Date.now()) {
+    const builders = ctx?.state?.automessageBuilders;
+    if (!builders) return;
+    for (const [userId, state] of builders.entries()) {
+        if (state && typeof state.createdAt === 'number' && (now - state.createdAt) > BUILDER_TTL_MS) {
+            builders.delete(userId);
+        }
     }
 }
 
@@ -188,11 +201,13 @@ async function handleSlashCommand(interaction) {
 
     if (interaction.commandName === 'automessage') {
         if (interaction.options.getSubcommand() === 'create') {
+            pruneAutomessageBuilders();
             ctx.state.automessageBuilders.set(interaction.user.id, {
                 name: 'Reputation Reminder', channelId: null, intervalHours: 12, deletePrevious: false,
                 title: 'Say thanks to your fellow Indexers!', titleUrl: '',
                 description: 'Give reputation by reacting with the :froggy_rep: emote, thank them in a direct reply, or via the `/reputation user:` command in #bot-commands.\n\nCheck someone\'s reputation before you trade by using `/profile user:` in #bot-commands & by viewing their role.',
-                color: '#a8d64d', authorName: '', authorIcon: '', thumbnailUrl: '', imageUrl: '', footerText: '', footerIcon: ''
+                color: '#a8d64d', authorName: '', authorIcon: '', thumbnailUrl: '', imageUrl: '', footerText: '', footerIcon: '',
+                createdAt: Date.now()
             });
             await sendAutomessageBuilder(interaction);
             return true;
@@ -313,14 +328,17 @@ async function handleButton(interaction) {
     if (interaction.customId === 'btn_am_launch') {
         const state = ctx.state.automessageBuilders.get(interaction.user.id);
         if (!state || !state.channelId) return interaction.reply({ content: '❌ You must select a Target Channel before launching!', flags: MessageFlags.Ephemeral });
+        if (FORBIDDEN_AM_KEYS.has(state.name)) return interaction.reply({ content: '❌ Invalid automessage name.', flags: MessageFlags.Ephemeral });
         if (!state.description && !state.title && !state.imageUrl) return interaction.reply({ content: '❌ The embed must have at least a Title, Description, or an Image to send.', flags: MessageFlags.Ephemeral });
 
+        const existing = Object.prototype.hasOwnProperty.call(db.automessages.data, state.name) ? db.automessages.data[state.name] : null;
+        const preservedLastMessageId = existing && existing.channelId === state.channelId ? (existing.lastMessageId || null) : null;
         const firstPost = Date.now() + (state.intervalHours * 60 * 60 * 1000);
         db.automessages.data[state.name] = {
             channelId: state.channelId,
             intervalHours: state.intervalHours,
             deletePrevious: state.deletePrevious,
-            lastMessageId: null,
+            lastMessageId: preservedLastMessageId,
             nextPostTime: firstPost,
             title: state.title,
             titleUrl: state.titleUrl,
@@ -349,8 +367,8 @@ async function handleModal(interaction) {
         if (interaction.customId === 'modal_am_basics') {
             const name = interaction.fields.getTextInputValue('am_name').trim();
             const hours = parseFloat(interaction.fields.getTextInputValue('am_hours'));
-            if (!name || !Number.isFinite(hours) || hours <= 0) {
-                return interaction.reply({ content: '❌ Name is required and interval must be > 0 hours.', flags: MessageFlags.Ephemeral });
+            if (!name || FORBIDDEN_AM_KEYS.has(name) || !Number.isFinite(hours) || hours <= 0) {
+                return interaction.reply({ content: '❌ Valid name is required and interval must be > 0 hours.', flags: MessageFlags.Ephemeral });
             }
             state.name = name;
             state.intervalHours = hours;
@@ -410,6 +428,7 @@ async function handleSelectMenu(interaction) {
 module.exports = {
     init,
     buildAutomessageEmbed,
+    pruneAutomessageBuilders,
     handleSlashCommand,
     handleButton,
     handleModal,
