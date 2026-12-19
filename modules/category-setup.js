@@ -12,7 +12,7 @@ function init(_ctx, _deps = {}) {
     deps = _deps;
 }
 
-async function ensurePinnedBoard({ channel, savedChannelId, savedMessageId, matchTitleFragment, buildEmbed }) {
+async function ensurePinnedBoard({ channel, savedChannelId, savedMessageId, matchTitleFragment, buildPayload }) {
     let msg = null;
     if (savedChannelId === channel.id && savedMessageId) {
         msg = await channel.messages.fetch(savedMessageId).catch(() => null);
@@ -24,18 +24,18 @@ async function ensurePinnedBoard({ channel, savedChannelId, savedMessageId, matc
             msg = values.find(m =>
                 m.author?.id === ctx.client.user?.id &&
                 Array.isArray(m.embeds) &&
-                m.embeds.some(e => String(e.title || '').includes(matchTitleFragment))
+                m.embeds.some(e => String(e.title || '').includes(matchTitleFragment) || String(e.author?.name || '').includes(matchTitleFragment))
             ) || null;
         }
     }
 
-    const embed = await buildEmbed();
+    const payload = await buildPayload();
     if (msg) {
-        await msg.edit({ embeds: [embed] }).catch(() => {});
+        await msg.edit(payload).catch(() => {});
         return { action: 'updated', channelId: channel.id, messageId: msg.id };
     }
 
-    const sent = await channel.send({ embeds: [embed] });
+    const sent = await channel.send(payload);
     await sent.pin().catch(() => {});
     return { action: 'created', channelId: channel.id, messageId: sent.id };
 }
@@ -74,7 +74,7 @@ async function setupTwitchCategory(categoryId = constants.TWITCH_CATEGORY_ID) {
                 savedChannelId: db.queue.data.boardChannelId,
                 savedMessageId: db.queue.data.boardMessageId,
                 matchTitleFragment: 'Live Viewer Queue',
-                buildEmbed: () => deps.queue.buildQueueBoardEmbed(guild)
+                buildPayload: async () => ({ embeds: [await deps.queue.buildQueueBoardEmbed(guild)] })
             });
             db.queue.data.boardChannelId = res.channelId;
             db.queue.data.boardMessageId = res.messageId;
@@ -87,7 +87,7 @@ async function setupTwitchCategory(categoryId = constants.TWITCH_CATEGORY_ID) {
 
     // 2. Auto-link / refresh #twitch-schedule
     const schedCh = children.find(c => isText(c) && /schedule/i.test(c.name || ''));
-    if (schedCh && deps.scheduleSync?.buildScheduleBoardEmbed) {
+    if (schedCh && (deps.scheduleSync?.buildScheduleBoardPayload || deps.scheduleSync?.buildScheduleBoardEmbed)) {
         try {
             const eventsMap = guild.scheduledEvents?.fetch ? await guild.scheduledEvents.fetch().catch(() => null) : null;
             const discordEvents = eventsMap ? [...eventsMap.values()] : [];
@@ -96,7 +96,9 @@ async function setupTwitchCategory(categoryId = constants.TWITCH_CATEGORY_ID) {
                 savedChannelId: db.scheduleConfig.data.boardChannelId,
                 savedMessageId: db.scheduleConfig.data.boardMessageId,
                 matchTitleFragment: 'Schedule',
-                buildEmbed: () => deps.scheduleSync.buildScheduleBoardEmbed(ctx.state.lastScheduleSegments || [], discordEvents)
+                buildPayload: async () => deps.scheduleSync.buildScheduleBoardPayload
+                    ? deps.scheduleSync.buildScheduleBoardPayload(ctx.state.lastScheduleSegments || [], discordEvents)
+                    : { embeds: [deps.scheduleSync.buildScheduleBoardEmbed(ctx.state.lastScheduleSegments || [], discordEvents)] }
             });
             db.scheduleConfig.data.boardChannelId = res.channelId;
             db.scheduleConfig.data.boardMessageId = res.messageId;
