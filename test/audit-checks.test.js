@@ -139,6 +139,8 @@ const itemTracking = require('../modules/item-tracking');
 const giveaways = require('../modules/giveaways');
 const adminCommands = require('../modules/admin-commands');
 const profiles = require('../modules/profiles');
+const gamePoll = require('../modules/game-poll');
+const categorySetup = require('../modules/category-setup');
 
 test('db: corrupt JSON creates backup, locks writes, retires chests, and never creates repo data/', () => {
     assert.equal(fs.existsSync(path.join(repoRoot, 'data')), false);
@@ -1534,7 +1536,6 @@ test('Schedule Board merges manual Discord Scheduled Events and deduplicates Twi
 });
 
 test('Twitch Category Self-Setup (1526317119996821720) auto-links boards idempotently and updates Queue VC', async () => {
-    const categorySetup = require('../modules/category-setup');
     assert.equal(constants.TWITCH_CATEGORY_ID, '1526317119996821720');
 
     const sentMsgs = new Map();
@@ -1624,5 +1625,78 @@ test('Twitch Category Self-Setup (1526317119996821720) auto-links boards idempot
         [db.scheduleConfig.data.boardChannelId, db.scheduleConfig.data.boardMessageId] = prevSBoard;
         db.queue.save();
         db.scheduleConfig.save();
+    }
+});
+
+test('Community Game Poll enforces 5-game cap, 1 submission per user, live vote switching, and Role Perks v3.0 payload', async () => {
+    const state = { cachedBroadcasterProfile: { login: 'pyranpu', displayName: 'Pyranpu' } };
+    gamePoll.init({ client: { channels: { fetch: async () => null } }, state });
+    categorySetup.init({ client: {}, state }, { queue, scheduleSync, gamePoll, roles });
+
+    const prevGames = db.gamePoll.data.games;
+    try {
+        db.gamePoll.data.games = [];
+
+        // 1. Submit 5 unique games from 5 users
+        for (let i = 1; i <= 5; i++) {
+            const replies = [];
+            await gamePoll.handleModal({
+                isModalSubmit: () => true,
+                customId: 'modal_gamepoll_submit',
+                user: { id: `u-${i}`, username: `user${i}` },
+                fields: { getTextInputValue: (k) => (k === 'game_title' ? `Game ${i}` : `Pitch ${i}`) },
+                reply: async (p) => replies.push(p)
+            });
+            assert.match(replies[0].content, new RegExp(`Added \\*\\*Game ${i}\\*\\*`));
+        }
+        assert.equal(db.gamePoll.data.games.length, 5);
+
+        // 2. 6th user is blocked by 5-game cap
+        const capReplies = [];
+        await gamePoll.handleButton({
+            isButton: () => true,
+            customId: 'btn_gamepoll_submit',
+            user: { id: 'u-6' },
+            reply: async (p) => capReplies.push(p)
+        });
+        assert.match(capReplies[0].content, /already full/);
+
+        // 3. Removing slot 5 allows checking 1-submission-per-person enforcement on u-1
+        db.gamePoll.data.games.pop();
+        const dupUserReplies = [];
+        await gamePoll.handleButton({
+            isButton: () => true,
+            customId: 'btn_gamepoll_submit',
+            user: { id: 'u-1' },
+            reply: async (p) => dupUserReplies.push(p)
+        });
+        assert.match(dupUserReplies[0].content, /already submitted/);
+
+        // 4. Voting switches cleanly between options and toggles off on second click
+        let lastUpdate = null;
+        await gamePoll.handleButton({
+            isButton: () => true,
+            customId: 'btn_gamepoll_vote_0',
+            user: { id: 'voter-1' },
+            update: async (p) => { lastUpdate = p; }
+        });
+        assert.deepEqual(db.gamePoll.data.games[0].votes, ['voter-1']);
+        assert.ok(lastUpdate && lastUpdate.embeds.length === 1);
+
+        await gamePoll.handleButton({
+            isButton: () => true,
+            customId: 'btn_gamepoll_vote_1',
+            user: { id: 'voter-1' },
+            update: async (p) => { lastUpdate = p; }
+        });
+        assert.deepEqual(db.gamePoll.data.games[0].votes, []);
+        assert.deepEqual(db.gamePoll.data.games[1].votes, ['voter-1']);
+
+        // 5. Role Perks v3.0 payload builds cleanly
+        const perks = categorySetup.buildRolePerksPayload();
+        assert.ok(perks.embeds.length === 1 && perks.components.length === 1);
+    } finally {
+        db.gamePoll.data.games = prevGames;
+        db.gamePoll.save();
     }
 });

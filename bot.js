@@ -35,6 +35,7 @@ const scheduleSync    = require('./modules/schedule-sync');
 const profiles        = require('./modules/profiles');
 const giveaways       = require('./modules/giveaways');
 const adminCommands   = require('./modules/admin-commands');
+const gamePoll        = require('./modules/game-poll');
 const categorySetup   = require('./modules/category-setup');
 const backgroundTasks = require('./modules/background-tasks');
 
@@ -72,7 +73,8 @@ scheduleSync.init(ctx);
 profiles.init(ctx);
 giveaways.init(ctx);
 adminCommands.init(ctx, roles.syncUserRoles);
-categorySetup.init(ctx, { queue, scheduleSync });
+gamePoll.init(ctx);
+categorySetup.init(ctx, { queue, scheduleSync, gamePoll, roles });
 
 webServer.init(ctx, {
     syncUserRoles: roles.syncUserRoles,
@@ -163,7 +165,11 @@ const commands = [
     new SlashCommandBuilder().setName('queue-board').setDescription('Mod/Admin: Post and pin a live auto-updating Discord Queue Board.').addChannelOption(opt => opt.setName('channel').setDescription('Channel to post board in (defaults to current)').setRequired(false)).addChannelOption(opt => opt.setName('voice_channel').setDescription('Optional lobby Voice Channel for Ready-Check badges').setRequired(false)),
     new SlashCommandBuilder().setName('spawn-schedule-board').setDescription('Admin: Post and pin an auto-updating local-timezone schedule card.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('channel').setDescription('Channel to post schedule card in (defaults to current)').setRequired(false)),
     new SlashCommandBuilder().setName('spawn-notif-menu').setDescription('Admin: Spawn an opt-in Notification Roles dropdown menu.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('channel').setDescription('Channel to spawn menu in (defaults to current)').setRequired(false)).addRoleOption(opt => opt.setName('stream_role').setDescription('Stream live ping role').setRequired(false)).addRoleOption(opt => opt.setName('giveaway_role').setDescription('Giveaway ping role').setRequired(false)).addRoleOption(opt => opt.setName('extra_role').setDescription('Optional extra notification role').setRequired(false)),
-    new SlashCommandBuilder().setName('setup-twitch-category').setDescription('Admin: Auto-link Queue Board, Schedule Board, and Queue VC inside the Twitch category.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('category').setDescription('Category to scan (defaults to [ Twitch ])').addChannelTypes(ChannelType.GuildCategory).setRequired(false))
+    new SlashCommandBuilder().setName('setup-twitch-category').setDescription('Admin: Auto-link Queue Board, Schedule Board, Game Poll, Role Perks, and Queue VC.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('category').setDescription('Category to scan (defaults to [ Twitch ])').addChannelTypes(ChannelType.GuildCategory).setRequired(false)),
+    new SlashCommandBuilder().setName('spawn-role-perks').setDescription('Admin: Post or update the FrogBot v3.0 Role Perks embed.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('channel').setDescription('Channel to post in (defaults to current)').setRequired(false)),
+    new SlashCommandBuilder().setName('spawn-game-poll').setDescription('Mod/Admin: Post a live 5-game community submission & voting poll.').addChannelOption(opt => opt.setName('channel').setDescription('Channel to post in (defaults to current)').setRequired(false)),
+    new SlashCommandBuilder().setName('game-poll-remove').setDescription('Mod/Admin: Remove one game slot (1-5) from the live game poll.').addIntegerOption(opt => opt.setName('slot').setDescription('Slot number (1 to 5)').setRequired(true).setMinValue(1).setMaxValue(5)),
+    new SlashCommandBuilder().setName('game-poll-reset').setDescription('Mod/Admin: Clear all games and reset the live community game poll.')
 ].map(command => command.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
@@ -195,6 +201,7 @@ client.on('interactionCreate', async interaction => {
             if (await profiles.handleSlashCommand(interaction)) return;
             if (await giveaways.handleSlashCommand(interaction)) return;
             if (await scheduleSync.handleSlashCommand(interaction)) return;
+            if (await gamePoll.handleSlashCommand(interaction)) return;
             if (await categorySetup.handleSlashCommand(interaction)) return;
             if (await queue.handleDiscordInteraction(interaction)) return;
             if (await adminCommands.handleSlashCommand(interaction)) return;
@@ -202,6 +209,8 @@ client.on('interactionCreate', async interaction => {
             if (await tickets.handleButton(interaction)) return;
             if (await roles.handleButton(interaction)) return;
             if (await giveaways.handleButton(interaction)) return;
+            if (await gamePoll.handleButton(interaction)) return;
+            if (await categorySetup.handleButton(interaction)) return;
             if (await queue.handleDiscordInteraction(interaction)) return;
             if (await adminCommands.handleButton(interaction)) return;
         } else if (interaction.isStringSelectMenu() || interaction.isChannelSelectMenu() || interaction.isRoleSelectMenu()) {
@@ -212,6 +221,7 @@ client.on('interactionCreate', async interaction => {
         } else if (interaction.isModalSubmit()) {
             if (await tickets.handleModal(interaction)) return;
             if (await giveaways.handleModal(interaction)) return;
+            if (await gamePoll.handleModal(interaction)) return;
             if (await queue.handleDiscordInteraction(interaction)) return;
             if (await adminCommands.handleModal(interaction)) return;
         }
