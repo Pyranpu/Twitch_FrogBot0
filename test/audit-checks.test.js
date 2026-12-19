@@ -690,3 +690,95 @@ test('schedule-sync: updates category & end time and removes stale rescheduled b
     assert.equal(eventEdits[0].scheduledEndTime.getTime(), end1.getTime());
     assert.deepEqual(deletedIds, ['evt-stale']);
 });
+
+test('tickets (FB-008): supports hyphenated ticket channel names and grants all staff roles visibility', async () => {
+    const prevModRole = process.env.ROLE_MODERATOR;
+    const modRole = 'role-mod-1';
+    const extraStaffRole = 'role-admin-2';
+    process.env.ROLE_MODERATOR = modRole;
+    constants.IMMUNE_MOD_ROLES.push(extraStaffRole);
+
+    tickets.init({
+        client: {
+            user: { id: 'bot-1' },
+            users: { fetch: async () => null },
+            channels: { fetch: async () => null }
+        },
+        state: {}
+    });
+
+    try {
+        const createdChannels = [];
+        const modalReplies = [];
+        const guildRolesCache = new Map([
+            [modRole, { id: modRole }],
+            [extraStaffRole, { id: extraStaffRole }]
+        ]);
+
+        await tickets.handleModal({
+            customId: 'modal_ticket_link_twitch',
+            user: { id: 'u-opener', tag: 'opener#0001', username: 'opener', displayAvatarURL: () => 'avatar.png' },
+            channel: { parentId: 'cat-1' },
+            fields: {
+                getTextInputValue: (k) => (k === 'ticket_subject' ? 'pyranpu_fan' : 'Cannot link account')
+            },
+            guild: {
+                roles: { everyone: { id: 'everyone-1' }, cache: guildRolesCache },
+                channels: {
+                    create: async (opts) => {
+                        createdChannels.push(opts);
+                        return { id: 'chan-t1', name: opts.name, send: async () => {} };
+                    }
+                }
+            },
+            deferReply: async () => {},
+            editReply: async (p) => modalReplies.push(p)
+        });
+
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].name, 'ticket-link-twitch-0001');
+        const overwriteIds = createdChannels[0].permissionOverwrites.map(pw => pw.id);
+        assert.ok(overwriteIds.includes(modRole), 'ROLE_MODERATOR must receive ticket overwrite');
+        assert.ok(overwriteIds.includes(extraStaffRole), 'IMMUNE_MOD_ROLES must receive ticket overwrite');
+
+        // /ticket-add-user accepts hyphenated ticket names (link-twitch, report-user, report-bug)
+        const staffMember = {
+            permissions: { has: () => false },
+            roles: { cache: { has: (r) => r === extraStaffRole } }
+        };
+        for (const chanName of ['ticket-link-twitch-0001', 'ticket-report-user-0002', 'ticket-report-bug-0003']) {
+            let editedUserId = null;
+            const addReplies = [];
+            await tickets.handleSlashCommand({
+                commandName: 'ticket-add-user',
+                user: { id: 'staff-1' },
+                member: staffMember,
+                channel: {
+                    name: chanName,
+                    permissionOverwrites: { edit: async (id) => { editedUserId = id; } }
+                },
+                options: { getUser: () => ({ id: 'u-helper' }) },
+                reply: async (p) => addReplies.push(p)
+            });
+            assert.equal(editedUserId, 'u-helper', `Expected ${chanName} to accept /ticket-add-user`);
+            assert.match(addReplies[0].content, /Added <@u-helper>/);
+        }
+
+        // Non-ticket channel is still rejected
+        const rejectReplies = [];
+        await tickets.handleSlashCommand({
+            commandName: 'ticket-add-user',
+            user: { id: 'staff-1' },
+            member: staffMember,
+            channel: { name: 'general', permissionOverwrites: { edit: async () => {} } },
+            options: { getUser: () => ({ id: 'u-helper' }) },
+            reply: async (p) => rejectReplies.push(p)
+        });
+        assert.match(rejectReplies[0].content, /active ticket channel/);
+    } finally {
+        const idx = constants.IMMUNE_MOD_ROLES.indexOf(extraStaffRole);
+        if (idx !== -1) constants.IMMUNE_MOD_ROLES.splice(idx, 1);
+        if (prevModRole === undefined) delete process.env.ROLE_MODERATOR;
+        else process.env.ROLE_MODERATOR = prevModRole;
+    }
+});

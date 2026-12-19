@@ -17,7 +17,7 @@ const db        = require('../lib/db');
 const constants = require('../lib/constants');
 const utils     = require('../lib/utils');
 
-const TICKET_CHANNEL_RE = /^ticket-[a-z_]+-\d{4}$/;
+const TICKET_CHANNEL_RE = /^ticket-[a-z0-9_-]+-\d{4}$/;
 const closingTickets = new Set();
 
 let ctx; // { client, state }
@@ -251,15 +251,22 @@ async function handleModal(interaction) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
         const ticketNumStr = String(db.ticketCounts.data[reason]).padStart(4, '0');
-        const safeChannelName = `ticket-${reason}-${ticketNumStr}`.substring(0, 100);
+        const normalizedReason = reason.toLowerCase().replace(/_/g, '-');
+        const safeChannelName = `ticket-${normalizedReason}-${ticketNumStr}`.substring(0, 100);
 
         const permissionOverwrites = [
             { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
             { id: interaction.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
             { id: ctx.client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] }
         ];
-        if (process.env.ROLE_MODERATOR && interaction.guild.roles.cache.has(process.env.ROLE_MODERATOR)) {
-            permissionOverwrites.push({ id: process.env.ROLE_MODERATOR, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] });
+        const staffRoleIds = new Set([process.env.ROLE_MODERATOR, ...constants.IMMUNE_MOD_ROLES].filter(Boolean));
+        for (const roleId of staffRoleIds) {
+            if (interaction.guild.roles.cache.has(roleId)) {
+                permissionOverwrites.push({
+                    id: roleId,
+                    allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
+                });
+            }
         }
 
         try {
