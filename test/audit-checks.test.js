@@ -1494,3 +1494,41 @@ test('Queue Status VC (1567703574518038650) & Stream Live Sync toggle', async ()
         db.queue.save();
     }
 });
+
+test('Schedule Board merges manual Discord Scheduled Events and deduplicates Twitch-synced events', () => {
+    const t1 = new Date(Date.now() + 3600 * 1000);
+    const t2 = new Date(Date.now() + 7200 * 1000);
+    scheduleSync.init({ client: {}, state: { isStreamLive: false, cachedBroadcasterProfile: { login: 'pyranpu' } } });
+
+    const twitchSegments = [{ name: 'Ranked Grind', category: 'Valorant', startTime: t1 }];
+    const discordEvents = [
+        // Duplicate of Twitch-synced event -> must be skipped
+        {
+            name: 'Ranked Grind',
+            status: 1,
+            scheduledStartTimestamp: t1.getTime(),
+            entityMetadata: { location: 'twitch.tv/pyranpu' },
+            description: 'Category: Valorant\n\n*Synced automatically from Twitch schedule.*'
+        },
+        // Manual Discord-only community event -> must be included
+        {
+            name: 'Discord Movie Night',
+            status: 1,
+            scheduledStartTimestamp: t2.getTime(),
+            entityMetadata: { location: 'Theater VC' },
+            description: 'Bring popcorn!'
+        }
+    ];
+
+    const merged = scheduleSync.mergeScheduleAndDiscordEvents(twitchSegments, discordEvents);
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0].source, 'twitch');
+    assert.equal(merged[1].source, 'discord');
+    assert.equal(merged[1].name, 'Discord Movie Night');
+
+    const embed = scheduleSync.buildScheduleBoardEmbed(twitchSegments, discordEvents);
+    const desc = embed.data?.description || embed.description || '';
+    assert.match(desc, /Ranked Grind/);
+    assert.match(desc, /Discord Movie Night/);
+    assert.match(desc, /Theater VC/);
+});

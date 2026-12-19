@@ -137,7 +137,56 @@ async function autoSyncSchedule(interaction = null, manualWipeCount = 0) {
     }
 }
 
-function buildScheduleBoardEmbed(segments = []) {
+let scheduleBoardTimer = null;
+
+function scheduleBoardRefresh(debounceMs = 1500) {
+    if (!db.scheduleConfig.data.boardChannelId || !db.scheduleConfig.data.boardMessageId || !ctx?.client) return;
+    if (scheduleBoardTimer) clearTimeout(scheduleBoardTimer);
+    scheduleBoardTimer = setTimeout(() => {
+        scheduleBoardTimer = null;
+        updateScheduleBoard().catch(() => {});
+    }, debounceMs);
+    if (typeof scheduleBoardTimer.unref === 'function') scheduleBoardTimer.unref();
+}
+
+function mergeScheduleAndDiscordEvents(twitchSegments = [], discordEvents = []) {
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    const merged = (twitchSegments || [])
+        .filter(s => s?.startTime && s.startTime.getTime() > cutoff)
+        .map(s => ({
+            name: s.name || 'Twitch Stream',
+            startTime: s.startTime,
+            category: s.category || 'Just Chatting',
+            source: 'twitch',
+            isActive: false
+        }));
+
+    for (const ev of (discordEvents || [])) {
+        if (!ev || (ev.status !== 1 && ev.status !== 2)) continue;
+        const startTs = ev.scheduledStartTimestamp || (ev.scheduledStartAt ? ev.scheduledStartAt.getTime() : null);
+        if (!startTs || (ev.status === 1 && startTs <= cutoff)) continue;
+
+        const desc = String(ev.description || '');
+        const loc = String(ev.entityMetadata?.location || '');
+        const isBotSyncedTwitch = desc.includes('*Synced automatically from Twitch schedule.*') || desc.includes('*Synced automatically from live Twitch stream.*');
+        const matchesTwitchSegment = merged.some(m => Math.abs(m.startTime.getTime() - startTs) < 15 * 60 * 1000 && (loc.includes('twitch.tv') || isBotSyncedTwitch));
+        if (matchesTwitchSegment || isBotSyncedTwitch) continue;
+
+        const label = loc && !loc.startsWith('http') ? loc : 'Discord Event';
+        merged.push({
+            name: ev.name || 'Community Event',
+            startTime: new Date(startTs),
+            category: label,
+            source: 'discord',
+            isActive: ev.status === 2
+        });
+    }
+
+    merged.sort((a, b) => a.startTime.getTime() - b.startTime.getTime());
+    return merged;
+}
+
+function buildScheduleBoardEmbed(segments = [], discordEvents = []) {
     const { EmbedBuilder } = require('discord.js');
     const isLive = Boolean(ctx?.state?.isStreamLive);
     const login = ctx?.state?.cachedBroadcasterProfile?.login || 'streamer';
@@ -148,23 +197,35 @@ function buildScheduleBoardEmbed(segments = []) {
             ? `⚪ Currently Offline • Last live <t:${Math.floor(lastLiveAt / 1000)}:R>`
             : `⚪ Currently Offline • https://twitch.tv/${login}`;
 
-    const upcoming = (segments || [])
-        .filter(s => s?.startTime && s.startTime.getTime() > Date.now() - 15 * 60 * 1000)
-        .slice(0, 7);
+    const upcoming = mergeScheduleAndDiscordEvents(segments, discordEvents).slice(0, 10);
 
     const scheduleLines = upcoming.length > 0
         ? upcoming.map(s => {
             const unix = Math.floor(s.startTime.getTime() / 1000);
-            return `• **${s.name}** (${s.category || 'Just Chatting'})\n  <t:${unix}:F> (<t:${unix}:R>)`;
+            const icon = s.isActive ? '🔴' : (s.source === 'discord' ? '🎉' : '🟣');
+            const statusTag = s.isActive ? ' [LIVE NOW]' : '';
+            return `${icon} **${s.name}** (${s.category})${statusTag}\n  <t:${unix}:F> (<t:${unix}:R>)`;
         }).join('\n')
-        : '*No upcoming scheduled streams posted on Twitch yet.*';
+        : '*No upcoming Twitch streams or Discord events scheduled yet.*';
 
     return new EmbedBuilder()
         .setColor(isLive ? '#9146FF' : '#87bdd8')
-        .setTitle(isLive ? '🔴 LIVE NOW - Stream Schedule' : '📅 Upcoming Stream Schedule')
+        .setTitle(isLive ? '🔴 LIVE NOW - Stream & Event Schedule' : '📅 Upcoming Stream & Event Schedule')
         .setDescription(`${statusLine}\n\n${scheduleLines}`)
-        .setFooter({ text: 'Times automatically display in your local timezone' })
+        .setFooter({ text: 'Syncs Twitch Schedule + Discord Events • Times shown in your local timezone' })
         .setTimestamp();
+}
+
+async function fetchGuildScheduledEventsSafe() {
+    if (!ctx?.client?.guilds?.fetch || !process.env.DISCORD_GUILD_ID) return [];
+    try {
+        const guild = await ctx.client.guilds.fetch(process.env.DISCORD_GUILD_ID).catch(() => null);
+        if (!guild?.scheduledEvents?.fetch) return [];
+        const events = await guild.scheduledEvents.fetch();
+        return [...events.values()];
+    } catch (_) {
+        return [];
+    }
 }
 
 async function updateScheduleBoard(segments = null) {
@@ -177,7 +238,8 @@ async function updateScheduleBoard(segments = null) {
         const msg = await ch.messages.fetch(messageId).catch(() => null);
         if (!msg) return false;
         const cachedSegments = segments || ctx.state.lastScheduleSegments || [];
-        const embed = buildScheduleBoardEmbed(cachedSegments);
+        const discordEvents = await fetchGuildScheduledEventsSafe();
+        const embed = buildScheduleBoardEmbed(cachedSegments, discordEvents);
         await msg.edit({ embeds: [embed] }).catch(() => {});
         return true;
     } catch (_) {
@@ -199,13 +261,14 @@ async function handleSlashCommand(interaction) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const targetChannel = interaction.options.getChannel('channel') || interaction.channel;
         const res = await autoSyncSchedule(interaction);
-        const embed = buildScheduleBoardEmbed(ctx.state.lastScheduleSegments || []);
+        const discordEvents = await fetchGuildScheduledEventsSafe();
+        const embed = buildScheduleBoardEmbed(ctx.state.lastScheduleSegments || [], discordEvents);
         const msg = await targetChannel.send({ embeds: [embed] });
         await msg.pin().catch(() => {});
         db.scheduleConfig.data.boardChannelId = targetChannel.id;
         db.scheduleConfig.data.boardMessageId = msg.id;
         db.scheduleConfig.save();
-        await interaction.editReply(`✅ Pinned auto-updating Schedule Board in <#${targetChannel.id}>${res.success ? ' and synced latest Twitch schedule' : ''}!`);
+        await interaction.editReply(`✅ Pinned auto-updating Schedule Board in <#${targetChannel.id}>${res.success ? ' and synced latest Twitch schedule + Discord events' : ''}!`);
         return true;
     }
 
@@ -255,7 +318,9 @@ async function handleSlashCommand(interaction) {
 module.exports = {
     init,
     autoSyncSchedule,
+    mergeScheduleAndDiscordEvents,
     buildScheduleBoardEmbed,
     updateScheduleBoard,
+    scheduleBoardRefresh,
     handleSlashCommand
 };

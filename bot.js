@@ -45,7 +45,8 @@ const client = new Client({
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.GuildVoiceStates,
-        GatewayIntentBits.GuildPresences
+        GatewayIntentBits.GuildPresences,
+        GatewayIntentBits.GuildScheduledEvents
     ]
 });
 
@@ -273,6 +274,11 @@ client.on('messageCreate', async message => {
 client.on('guildMemberUpdate', async (oldMember, newMember) => {
     await roles.handleGuildMemberUpdate(oldMember, newMember);
 });
+
+// Discord Scheduled Events listeners to keep the pinned Schedule Board live-synced
+client.on('guildScheduledEventCreate', () => scheduleSync.scheduleBoardRefresh());
+client.on('guildScheduledEventUpdate', () => scheduleSync.scheduleBoardRefresh());
+client.on('guildScheduledEventDelete', () => scheduleSync.scheduleBoardRefresh());
 
 let isShuttingDown = false;
 async function handleShutdown() {
