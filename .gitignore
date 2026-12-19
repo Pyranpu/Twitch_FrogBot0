@@ -10,3 +10,4 @@ __pycache__/
 data/
 .DS_Store
 Thumbs.db
+.sync_staging/

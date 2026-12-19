@@ -55,12 +55,27 @@ async function autoSyncSchedule(interaction = null, manualWipeCount = 0) {
                 if (matchingSegment) {
                     if (!matchingSegment.matchedDiscordEvent) {
                         matchingSegment.matchedDiscordEvent = event;
-                        if (event.status === 1 && event.name !== matchingSegment.name) {
-                            try {
-                                await event.edit({ name: matchingSegment.name });
-                                updatedCount++;
-                            } catch (e) {
-                                console.error('Schedule edit event error:', e.message || e);
+                        if (event.status === 1) {
+                            let safeEndTime = matchingSegment.endTime;
+                            if (safeEndTime.getTime() <= matchingSegment.startTime.getTime() + 60000) {
+                                safeEndTime = new Date(matchingSegment.startTime.getTime() + 2 * 60 * 60 * 1000);
+                            }
+                            const expectedDescription = `Category: ${matchingSegment.category}\n\n*Synced automatically from Twitch schedule.*`;
+                            const updates = {};
+                            if (event.name !== matchingSegment.name) updates.name = matchingSegment.name;
+                            if ((!event.description || event.description.startsWith('Category:')) && event.description !== expectedDescription) {
+                                updates.description = expectedDescription;
+                            }
+                            if (Math.abs((event.scheduledEndTimestamp || 0) - safeEndTime.getTime()) > 60 * 1000) {
+                                updates.scheduledEndTime = safeEndTime;
+                            }
+                            if (Object.keys(updates).length > 0) {
+                                try {
+                                    await event.edit(updates);
+                                    updatedCount++;
+                                } catch (e) {
+                                    console.error('Schedule edit event error:', e.message || e);
+                                }
                             }
                         }
                     } else if (event.creatorId === ctx.client.user.id && event.status === 1) {
@@ -73,7 +88,12 @@ async function autoSyncSchedule(interaction = null, manualWipeCount = 0) {
                     }
                 } else {
                     const canceledMatch = segments.find(s => (s.canceled_until || s.is_canceled) && Math.abs(event.scheduledStartTimestamp - new Date(s.start_time).getTime()) < 15 * 60 * 1000);
-                    if ((canceledMatch || isDuringVacation(event.scheduledStartTimestamp)) && event.creatorId === ctx.client.user.id && event.status === 1) {
+                    const eventDaysAway = (event.scheduledStartTimestamp - Date.now()) / (1000 * 60 * 60 * 24);
+                    const isStaleSyncedEvent = segments.length > 0
+                        && Boolean(event.description?.includes('*Synced automatically from Twitch schedule.*'))
+                        && eventDaysAway >= 0
+                        && eventDaysAway <= 20;
+                    if ((canceledMatch || isDuringVacation(event.scheduledStartTimestamp) || isStaleSyncedEvent) && event.creatorId === ctx.client.user.id && event.status === 1) {
                         try {
                             await event.delete();
                             deletedCount++;

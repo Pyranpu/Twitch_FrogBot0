@@ -5,7 +5,7 @@ const db = require('../lib/db');
 let ctx; // { client, state }
 let _moduleTasks = null;
 
-let lastSyncDay = '';
+let lastRoleSyncAt = 0;
 const runningTasks = new Set();
 
 function init(_ctx, moduleTasks = {}) {
@@ -150,9 +150,9 @@ async function runHourlyMaintenance() {
             await new Promise(res => setTimeout(res, 5000));
         }
 
-        const todayKey = new Date().toLocaleDateString('en-CA');
-        if (todayKey !== lastSyncDay) {
-            lastSyncDay = todayKey;
+        const now = Date.now();
+        if (!lastRoleSyncAt || now - lastRoleSyncAt >= 6 * 60 * 60 * 1000) {
+            lastRoleSyncAt = now;
             if (_moduleTasks?.autoSyncAllRoles) await _moduleTasks.autoSyncAllRoles();
         }
     } catch (err) {
@@ -161,6 +161,9 @@ async function runHourlyMaintenance() {
 }
 
 async function runBackgroundTasks() {
+    if (_moduleTasks?.fetchBroadcasterProfile) {
+        await runSafe('fetchBroadcasterProfile', _moduleTasks.fetchBroadcasterProfile);
+    }
     if (_moduleTasks?.updateChannelStats) {
         runSafe('updateChannelStats', _moduleTasks.updateChannelStats);
         setInterval(() => runSafe('updateChannelStats', _moduleTasks.updateChannelStats), 15 * 60 * 1000);

@@ -37,9 +37,9 @@ const tmiInstances = [];
 class Chainable {
     constructor() {
         return new Proxy(this, {
-            get(target, prop) {
+            get(target, prop, receiver) {
                 if (prop in target) return target[prop];
-                return () => target;
+                return () => receiver;
             }
         });
     }
@@ -130,6 +130,8 @@ const webServer = require('../modules/web-server');
 const roles = require('../modules/roles');
 const queue = require('../modules/queue');
 const twitchChat = require('../modules/twitch-chat');
+const streamMonitor = require('../modules/stream-monitor');
+const scheduleSync = require('../modules/schedule-sync');
 
 test('db: corrupt JSON creates backup, locks writes, retires chests, and never creates repo data/', () => {
     assert.equal(fs.existsSync(path.join(repoRoot, 'data')), false);
@@ -455,4 +457,236 @@ test('queue & twitch-chat: concurrency lock, !move score cap, NaN borrows, modal
     assert.ok(tmiClient.sent.some(m => m.msg.includes('already has Donator Priority')));
 
     twitchChat.flushChatStats();
+});
+
+test('stream-monitor: syncs live title & category, creates unscheduled events, and ends active events offline', async () => {
+    process.env.CHANNEL_ANNOUNCEMENTS = 'chan-announce';
+    const edits = [];
+    const createdEvents = [];
+    const activeEvent = {
+        id: 'evt-active',
+        name: 'Old Scheduled Title',
+        description: 'Category: Fortnite\n\n*Synced automatically from Twitch schedule.*',
+        status: 2,
+        entityMetadata: { location: 'twitch.tv/pyranpu' },
+        scheduledStartTimestamp: Date.now() - 30 * 60 * 1000,
+        scheduledEndTimestamp: Date.now() + 3 * 60 * 60 * 1000,
+        edit: async (payload) => {
+            edits.push(payload);
+            if (payload.name !== undefined) activeEvent.name = payload.name;
+            if (payload.description !== undefined) activeEvent.description = payload.description;
+            if (payload.status !== undefined) activeEvent.status = payload.status;
+        }
+    };
+    let currentEvents = new Map([['evt-active', activeEvent]]);
+    let existingMsg = {
+        id: 'msg-live-1',
+        author: { id: 'bot-1' },
+        embeds: [{ footer: { text: 'Live Updates Active' } }],
+        edit: async () => {}
+    };
+    const state = { cachedBroadcasterProfile: { login: 'pyranpu' }, liveAnnouncementId: 'msg-live-1' };
+    streamMonitor.init({
+        client: {
+            user: { id: 'bot-1' },
+            channels: {
+                fetch: async () => ({
+                    messages: {
+                        fetch: async (arg) => (typeof arg === 'string' ? existingMsg : { find: () => existingMsg })
+                    },
+                    send: async () => existingMsg
+                })
+            },
+            guilds: {
+                fetch: async () => ({
+                    scheduledEvents: {
+                        fetch: async () => currentEvents,
+                        create: async (payload) => {
+                            const evt = { ...payload, status: 1, edit: async (p) => { evt.status = p.status ?? evt.status; } };
+                            createdEvents.push(evt);
+                            return evt;
+                        }
+                    }
+                })
+            }
+        },
+        state
+    });
+
+    // Helix streams has stale title/game while Helix channels has freshly updated title/game
+    axiosMock.getHandler = async (url) => {
+        if (url.includes('helix/streams')) {
+            return {
+                data: {
+                    data: [{
+                        user_name: 'pyranpu',
+                        user_login: 'pyranpu',
+                        title: 'Stale Cached Title',
+                        game_name: 'Fortnite',
+                        viewer_count: 42,
+                        started_at: new Date(Date.now() - 600000).toISOString(),
+                        thumbnail_url: 'thumb_{width}x{height}.jpg'
+                    }]
+                }
+            };
+        }
+        if (url.includes('helix/channels')) {
+            return {
+                data: {
+                    data: [{
+                        title: 'Updated Mid-Stream Title! -> !join',
+                        game_name: 'Just Chatting'
+                    }]
+                }
+            };
+        }
+        return { data: { data: [] } };
+    };
+
+    await streamMonitor.monitorStreamStatus();
+    assert.equal(edits.length, 1);
+    assert.equal(edits[0].name, 'Updated Mid-Stream Title! -> !join');
+    assert.match(edits[0].description, /^Category: Just Chatting/);
+    assert.equal(activeEvent.name, 'Updated Mid-Stream Title! -> !join');
+
+    // Second poll with same title/game should not call edit again
+    await streamMonitor.monitorStreamStatus();
+    assert.equal(edits.length, 1);
+
+    // Subsequent mid-stream title change over 100 chars is truncated cleanly
+    const longTitle = 'A'.repeat(120);
+    axiosMock.getHandler = async (url) => {
+        if (url.includes('helix/streams')) {
+            return {
+                data: {
+                    data: [{
+                        user_name: 'pyranpu',
+                        user_login: 'pyranpu',
+                        title: longTitle,
+                        game_name: 'Just Chatting',
+                        viewer_count: 50,
+                        started_at: new Date(Date.now() - 1200000).toISOString(),
+                        thumbnail_url: 'thumb_{width}x{height}.jpg'
+                    }]
+                }
+            };
+        }
+        if (url.includes('helix/channels')) return { data: { data: [] } };
+        return { data: { data: [] } };
+    };
+
+    await streamMonitor.monitorStreamStatus();
+    assert.equal(edits.length, 2);
+    assert.equal(edits[1].name.length, 100);
+
+    // Unscheduled surprise stream creates and starts a new Discord event
+    currentEvents = new Map();
+    await streamMonitor.monitorStreamStatus();
+    assert.equal(createdEvents.length, 1);
+    assert.equal(createdEvents[0].status, 2);
+    assert.match(createdEvents[0].description, /Synced automatically from live Twitch stream/);
+
+    // Going offline ends active event even if live announcement message is missing and login uncached
+    existingMsg = null;
+    state.liveAnnouncementId = null;
+    state.cachedBroadcasterProfile = null;
+    activeEvent.status = 2;
+    currentEvents = new Map([['evt-active', activeEvent]]);
+    axiosMock.getHandler = async () => ({ data: { data: [] } });
+    await streamMonitor.monitorStreamStatus();
+    assert.equal(activeEvent.status, 3);
+});
+
+test('schedule-sync: updates category & end time and removes stale rescheduled bot events', async () => {
+    const now = Date.now();
+    const start1 = new Date(now + 24 * 60 * 60 * 1000);
+    const end1 = new Date(start1.getTime() + 3 * 60 * 60 * 1000);
+    const startOld = new Date(now + 48 * 60 * 60 * 1000);
+    const eventEdits = [];
+    const deletedIds = [];
+
+    const targetLoc = 'https:/' + '/twitch.tv/pyranpu';
+    const matchedEvent = {
+        id: 'evt-match',
+        creatorId: 'bot-1',
+        name: 'Stream 1',
+        description: 'Category: Old Game\n\n*Synced automatically from Twitch schedule.*',
+        status: 1,
+        entityMetadata: { location: targetLoc },
+        scheduledStartTimestamp: start1.getTime(),
+        scheduledEndTimestamp: start1.getTime() + 2 * 60 * 60 * 1000,
+        edit: async (p) => { eventEdits.push(p); },
+        delete: async () => { deletedIds.push('evt-match'); }
+    };
+    const staleMovedEvent = {
+        id: 'evt-stale',
+        creatorId: 'bot-1',
+        name: 'Moved Stream',
+        description: 'Category: Fortnite\n\n*Synced automatically from Twitch schedule.*',
+        status: 1,
+        entityMetadata: { location: targetLoc },
+        scheduledStartTimestamp: startOld.getTime(),
+        scheduledEndTimestamp: startOld.getTime() + 2 * 60 * 60 * 1000,
+        edit: async () => {},
+        delete: async () => { deletedIds.push('evt-stale'); }
+    };
+    const manualEvent = {
+        id: 'evt-manual',
+        creatorId: 'human-1',
+        name: 'Manual Community Night',
+        description: 'Custom description',
+        status: 1,
+        entityMetadata: { location: targetLoc },
+        scheduledStartTimestamp: startOld.getTime() + 60 * 60 * 1000,
+        scheduledEndTimestamp: startOld.getTime() + 3 * 60 * 60 * 1000,
+        edit: async () => {},
+        delete: async () => { deletedIds.push('evt-manual'); }
+    };
+
+    scheduleSync.init({
+        client: {
+            user: { id: 'bot-1' },
+            guilds: {
+                fetch: async () => ({
+                    scheduledEvents: {
+                        fetch: async () => new Map([
+                            ['evt-match', matchedEvent],
+                            ['evt-stale', staleMovedEvent],
+                            ['evt-manual', manualEvent]
+                        ]),
+                        create: async () => {}
+                    }
+                })
+            }
+        },
+        state: { cachedBroadcasterProfile: { login: 'pyranpu' }, isAutoSyncEnabled: true }
+    });
+
+    axiosMock.getHandler = async (url) => {
+        if (url.includes('helix/schedule')) {
+            return {
+                data: {
+                    data: {
+                        segments: [{
+                            title: 'Stream 1',
+                            start_time: start1.toISOString(),
+                            end_time: end1.toISOString(),
+                            category: { name: 'Minecraft' },
+                            is_recurring: false
+                        }],
+                        vacation: null
+                    }
+                }
+            };
+        }
+        return { data: { data: [] } };
+    };
+
+    const res = await scheduleSync.autoSyncSchedule();
+    assert.equal(res.success, true);
+    assert.equal(res.updated, 1);
+    assert.equal(res.deleted, 1);
+    assert.match(eventEdits[0].description, /^Category: Minecraft/);
+    assert.equal(eventEdits[0].scheduledEndTime.getTime(), end1.getTime());
+    assert.deepEqual(deletedIds, ['evt-stale']);
 });

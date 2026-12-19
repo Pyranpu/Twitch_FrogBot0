@@ -45,7 +45,17 @@ async function monitorStreamStatus() {
             const uptime = Math.floor((Date.now() - new Date(stream.started_at).getTime()) / 60000);
             const uptimeString = Math.floor(uptime / 60) > 0 ? `${Math.floor(uptime / 60)}h ${uptime % 60}m` : `${uptime % 60}m`;
 
-            const safeTitle = stream.title || 'Untitled Stream';
+            let liveTitle = stream.title;
+            let liveGame = stream.game_name;
+            try {
+                const chRes = await api.helixGet('channels', { broadcaster_id: process.env.TWITCH_BROADCASTER_ID });
+                const ch = chRes.data?.data?.[0];
+                if (ch?.title) liveTitle = ch.title;
+                if (ch?.game_name) liveGame = ch.game_name;
+            } catch (_) {}
+
+            const safeTitle = (liveTitle || 'Untitled Stream').trim() || 'Untitled Stream';
+            const safeGame = (liveGame || 'Just Chatting').trim() || 'Just Chatting';
             const liveEmbed = new EmbedBuilder()
                 .setColor('#a8d64d')
                 .setAuthor({ name: `${stream.user_name} is LIVE on Twitch!`, iconURL: avatarUrl, url: streamUrl })
@@ -53,7 +63,7 @@ async function monitorStreamStatus() {
                 .setURL(streamUrl)
                 .setImage(thumbnailUrl)
                 .addFields(
-                    { name: '🎮 Game', value: stream.game_name || 'Just Chatting', inline: true },
+                    { name: '🎮 Game', value: safeGame, inline: true },
                     { name: '👥 Viewers', value: `${stream.viewer_count}`, inline: true },
                     { name: '⏰ Uptime', value: uptimeString, inline: true }
                 )
@@ -72,11 +82,20 @@ async function monitorStreamStatus() {
             try {
                 const guild = await ctx.client.guilds.fetch(process.env.DISCORD_GUILD_ID);
                 const events = await guild.scheduledEvents.fetch();
-                const targetEvent = events.find(e => e.entityMetadata?.location?.includes('twitch.tv') && (e.status === 2 || (e.status === 1 && Math.abs(e.scheduledStartTimestamp - Date.now()) < 2 * 60 * 60 * 1000)));
+                const twitchEvents = [...events.values()].filter(e => e.entityMetadata?.location?.includes('twitch.tv'));
+                const targetEvent = twitchEvents.find(e => e.status === 2)
+                    || twitchEvents.find(e => e.status === 1 && Math.abs(e.scheduledStartTimestamp - Date.now()) < 2 * 60 * 60 * 1000);
+                const truncatedTitle = safeTitle.substring(0, 100);
                 if (targetEvent) {
                     const updates = {};
-                    const truncatedTitle = safeTitle.substring(0, 100);
-                    if (targetEvent.status === 1 && targetEvent.name !== truncatedTitle) updates.name = truncatedTitle;
+                    if (targetEvent.name !== truncatedTitle) updates.name = truncatedTitle;
+                    if (!targetEvent.description || targetEvent.description.startsWith('Category:')) {
+                        const footer = targetEvent.description?.includes('*Synced automatically from live Twitch stream.*')
+                            ? '*Synced automatically from live Twitch stream.*'
+                            : '*Synced automatically from Twitch schedule.*';
+                        const expectedDescription = `Category: ${safeGame}\n\n${footer}`;
+                        if (targetEvent.description !== expectedDescription) updates.description = expectedDescription;
+                    }
                     if (targetEvent.status === 1) updates.status = 2;
                     if (targetEvent.status === 2 || updates.status === 2) {
                         if (targetEvent.scheduledEndTimestamp && targetEvent.scheduledEndTimestamp - Date.now() < 60 * 60 * 1000) {
@@ -84,6 +103,17 @@ async function monitorStreamStatus() {
                         }
                     }
                     if (Object.keys(updates).length > 0) await targetEvent.edit(updates);
+                } else if (guild.scheduledEvents.create) {
+                    const created = await guild.scheduledEvents.create({
+                        name: truncatedTitle,
+                        scheduledStartTime: new Date(Date.now() + 10000),
+                        scheduledEndTime: new Date(Date.now() + 2 * 60 * 60 * 1000),
+                        privacyLevel: 2,
+                        entityType: 3,
+                        entityMetadata: { location: streamUrl },
+                        description: `Category: ${safeGame}\n\n*Synced automatically from live Twitch stream.*`
+                    });
+                    if (created?.edit) await created.edit({ status: 2 });
                 }
             } catch (e) {
                 console.error('Stream Monitor ScheduledEvent Sync Error:', e.message || e);
@@ -100,15 +130,17 @@ async function monitorStreamStatus() {
                     .setFooter({ text: '⚪ Stream Ended' })
                     .setTimestamp(new Date());
                 await existingMessage.edit({ content: `*This stream has ended. Catch the next one!*`, embeds: [offlineEmbed], components: [] });
+            }
 
-                try {
-                    const guild = await ctx.client.guilds.fetch(process.env.DISCORD_GUILD_ID);
-                    const events = await guild.scheduledEvents.fetch();
-                    const activeEvent = events.find(e => e.entityMetadata?.location?.includes(`twitch.tv/${ctx.state.cachedBroadcasterProfile?.login}`) && e.status === 2);
-                    if (activeEvent) await activeEvent.edit({ status: 3 });
-                } catch (err) {
-                    console.error('Stream Monitor End Event Error:', err.message || err);
-                }
+            try {
+                const guild = await ctx.client.guilds.fetch(process.env.DISCORD_GUILD_ID);
+                const events = await guild.scheduledEvents.fetch();
+                const targetLogin = ctx.state.cachedBroadcasterProfile?.login;
+                const matchPattern = targetLogin ? `twitch.tv/${targetLogin}` : 'twitch.tv';
+                const activeEvent = [...events.values()].find(e => e.entityMetadata?.location?.includes(matchPattern) && e.status === 2);
+                if (activeEvent) await activeEvent.edit({ status: 3 });
+            } catch (err) {
+                console.error('Stream Monitor End Event Error:', err.message || err);
             }
         }
     } catch (error) {
