@@ -87,7 +87,7 @@ function handleMatchmaking(trigger, action, args, channel, isMod) {
         let matchQueue = [];
         if (host2) {
             const host2HasEntry = Object.entries(db.borrows.data.items).some(([, data]) =>
-                data.recipient.toLowerCase() === host2 && (data.status === 'inactive' || data.status === 'active')
+                data?.recipient?.toLowerCase() === host2 && (data.status === 'inactive' || data.status === 'active')
             );
             if (host2HasEntry) matchQueue.push(host2);
         }
@@ -105,7 +105,7 @@ function handleMatchmaking(trigger, action, args, channel, isMod) {
 
         for (const user of matchQueue) {
             const userInactiveItems = Object.entries(db.borrows.data.items)
-                .filter(([, data]) => data.recipient.toLowerCase() === user && data.status === 'inactive')
+                .filter(([, data]) => data?.recipient?.toLowerCase() === user && data.status === 'inactive')
                 .sort((a, b) => a[1].date - b[1].date);
             let fulfilledThisRound = false;
 
@@ -113,13 +113,13 @@ function handleMatchmaking(trigger, action, args, channel, isMod) {
             for (const [inactiveId, inactiveData] of userInactiveItems) {
                 if (fulfilledThisRound) break;
 
-                const reqName = inactiveData.item.trim().toLowerCase();
+                const reqName = (inactiveData.item || '').trim().toLowerCase();
 
                 const possibleTransfer = Object.entries(db.borrows.data.items).find(([activeId, activeData]) => {
-                    if (activeData.status !== 'active' || usedTransferIds.has(activeId)) return false;
+                    if (activeData?.status !== 'active' || usedTransferIds.has(activeId)) return false;
                     // BUG FIX #21: Prevent self-match where user transfers from themselves
-                    if (activeData.recipient.toLowerCase() === user) return false;
-                    return reqName === activeData.item.trim().toLowerCase();
+                    if (activeData?.recipient?.toLowerCase() === user) return false;
+                    return reqName === (activeData.item || '').trim().toLowerCase();
                 });
 
                 if (possibleTransfer) {
@@ -169,7 +169,7 @@ function handleMatchmaking(trigger, action, args, channel, isMod) {
         // 4. Prompt Returns for un-transferred active [HAS] items
         for (const user of matchQueue) {
             const userActiveItems = Object.entries(db.borrows.data.items)
-                .filter(([, data]) => data.recipient.toLowerCase() === user && data.status === 'active');
+                .filter(([, data]) => data?.recipient?.toLowerCase() === user && data.status === 'active');
             for (const [activeId, activeData] of userActiveItems) {
                 if (!usedTransferIds.has(activeId)) {
                     activeMatch.returnsToHost.push({
@@ -202,33 +202,53 @@ function handleMatchmaking(trigger, action, args, channel, isMod) {
             return true;
         }
 
+        let skippedCount = 0;
+
         // Process Host 1 Supply
         if (activeMatch.hostSupplies) {
-            db.borrows.data.items[activeMatch.hostSupplies.newId].status = 'active';
+            const item = db.borrows.data.items[activeMatch.hostSupplies.newId];
+            if (item) item.status = 'active';
+            else skippedCount++;
         }
 
         // Process Host 2 Supply & Override Ownership
         if (activeMatch.host2Supplies) {
             activeMatch.host2Supplies.forEach(h2 => {
-                db.borrows.data.items[h2.newId].status = 'active';
-                db.borrows.data.items[h2.newId].owner = h2.from;
+                const item = db.borrows.data.items[h2.newId];
+                if (item) {
+                    item.status = 'active';
+                    item.owner = h2.from;
+                } else {
+                    skippedCount++;
+                }
             });
         }
 
-        // Process Transfers
+        // Process Transfers (preserve original owner from oldId)
         activeMatch.transfers.forEach(t => {
-            db.borrows.data.items[t.oldId].status = 'returned';
-            db.borrows.data.items[t.newId].status = 'active';
+            const oldItem = db.borrows.data.items[t.oldId];
+            const newItem = db.borrows.data.items[t.newId];
+            if (oldItem) oldItem.status = 'returned';
+            else skippedCount++;
+            if (newItem) {
+                newItem.status = 'active';
+                if (oldItem && oldItem.owner) newItem.owner = oldItem.owner;
+            } else {
+                skippedCount++;
+            }
         });
 
         // Process Returns to Owners
         activeMatch.returnsToHost.forEach(r => {
-            db.borrows.data.items[r.oldId].status = 'returned';
+            const oldItem = db.borrows.data.items[r.oldId];
+            if (oldItem) oldItem.status = 'returned';
+            else skippedCount++;
         });
 
         db.borrows.save();
         activeMatch = null;
-        sendChat(channel, "✅ Match confirmed! Inventories have been updated.");
+        const skippedNote = skippedCount > 0 ? ` (${skippedCount} stale/deleted item(s) skipped)` : '';
+        sendChat(channel, `✅ Match confirmed! Inventories have been updated.${skippedNote}`);
         return true;
     }
 
@@ -271,8 +291,8 @@ function handleItemCommands(trigger, args, channel, isMod) {
             return true;
         }
 
-        // BUG FIX #15: Use all IDs to avoid collisions when all previous items are returned
-        const allIds = Object.keys(db.borrows.data.items).map(Number);
+        // BUG FIX #15: Use finite numeric IDs to avoid collisions and NaN keys
+        const allIds = Object.keys(db.borrows.data.items).map(Number).filter(Number.isFinite);
         const id = allIds.length > 0 ? Math.max(...allIds) + 1 : 1;
 
         db.borrows.data.items[id] = { recipient, owner, item, status: 'active', counted: false, date: Date.now() };
@@ -304,8 +324,8 @@ function handleItemCommands(trigger, args, channel, isMod) {
             return true;
         }
 
-        // BUG FIX #15: Use all IDs to avoid collisions
-        const allIds = Object.keys(db.borrows.data.items).map(Number);
+        // BUG FIX #15: Use finite numeric IDs to avoid collisions and NaN keys
+        const allIds = Object.keys(db.borrows.data.items).map(Number).filter(Number.isFinite);
         const id = allIds.length > 0 ? Math.max(...allIds) + 1 : 1;
 
         db.borrows.data.items[id] = { recipient, owner, item, status: 'inactive', counted: false, date: Date.now() };

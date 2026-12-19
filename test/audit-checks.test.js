@@ -132,6 +132,7 @@ const queue = require('../modules/queue');
 const twitchChat = require('../modules/twitch-chat');
 const streamMonitor = require('../modules/stream-monitor');
 const scheduleSync = require('../modules/schedule-sync');
+const itemTracking = require('../modules/item-tracking');
 
 test('db: corrupt JSON creates backup, locks writes, retires chests, and never creates repo data/', () => {
     assert.equal(fs.existsSync(path.join(repoRoot, 'data')), false);
@@ -781,4 +782,53 @@ test('tickets (FB-008): supports hyphenated ticket channel names and grants all 
         if (prevModRole === undefined) delete process.env.ROLE_MODERATOR;
         else process.env.ROLE_MODERATOR = prevModRole;
     }
+});
+
+test('item-tracking (FB-009): guards !confirm against deleted items, preserves transfer owner, and blocks NaN IDs', () => {
+    const sent = [];
+    itemTracking.init({
+        state: {
+            twitchChatClient: {
+                say: (chan, msg) => {
+                    sent.push({ chan, msg });
+                    return Promise.resolve();
+                }
+            }
+        }
+    });
+
+    // 1. !lend and !request ignore non-numeric keys instead of generating NaN IDs
+    db.borrows.data.items = { corrupt_key: { status: 'returned' } };
+    itemTracking.handleItemCommands('!lend', ['!lend', '@alice', '@cohost', 'Golden Rod'], '#pyranpu', true);
+    assert.ok(db.borrows.data.items[1], '!lend should assign finite ID 1');
+    assert.equal(db.borrows.data.items[NaN], undefined);
+    assert.equal(db.borrows.data.items[1].owner, 'cohost');
+
+    itemTracking.handleItemCommands('!request', ['!request', '@bob', 'Golden Rod'], '#pyranpu', true);
+    assert.ok(db.borrows.data.items[2], '!request should assign finite ID 2');
+    assert.equal(db.borrows.data.items[NaN], undefined);
+    assert.equal(db.borrows.data.items[2].owner, 'pyranpu');
+
+    // 2. !match -> !confirm preserves cohost ownership on transfer from alice (#1) to bob (#2)
+    sent.length = 0;
+    itemTracking.handleMatchmaking('!match', 'match', ['!match'], '#pyranpu', true);
+    assert.ok(sent.some(m => m.msg.includes('passes "Golden Rod" to @bob')));
+    itemTracking.handleMatchmaking('!confirm', 'confirm', ['!confirm'], '#pyranpu', true);
+    assert.equal(db.borrows.data.items[1].status, 'returned');
+    assert.equal(db.borrows.data.items[2].status, 'active');
+    assert.equal(db.borrows.data.items[2].owner, 'cohost');
+
+    // 3. !confirm does not throw if an item is deleted between !match and !confirm
+    db.borrows.data.items = {
+        10: { recipient: 'alice', owner: 'pyranpu', item: 'Silver Net', status: 'active', counted: false, date: Date.now() },
+        11: { recipient: 'carol', owner: 'pyranpu', item: 'Silver Net', status: 'inactive', counted: false, date: Date.now() }
+    };
+    sent.length = 0;
+    itemTracking.handleMatchmaking('!match', 'match', ['!match'], '#pyranpu', true);
+    delete db.borrows.data.items[11];
+    assert.doesNotThrow(() => {
+        itemTracking.handleMatchmaking('!confirm', 'confirm', ['!confirm'], '#pyranpu', true);
+    });
+    assert.equal(db.borrows.data.items[10].status, 'returned');
+    assert.ok(sent.some(m => m.msg.includes('1 stale/deleted item(s) skipped')));
 });
