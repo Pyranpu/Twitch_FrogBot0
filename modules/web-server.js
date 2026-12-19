@@ -11,6 +11,7 @@ const PORT = parseInt(process.env.PORT, 10) || 3000;
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const oauthStates = new Map();
+const oauthTickets = new Map();
 
 let _callbacks = null; // { syncUserRoles, syncBitsLeaderboard }
 let routesRegistered = false;
@@ -38,6 +39,29 @@ function pruneExpiredStates() {
     for (const [k, exp] of oauthStates.entries()) {
         if (now > exp) oauthStates.delete(k);
     }
+    for (const [k, exp] of oauthTickets.entries()) {
+        if (now > exp) oauthTickets.delete(k);
+    }
+}
+
+function consumeOneTimeTicket(ticket) {
+    if (typeof ticket !== 'string' || !ticket) return false;
+    pruneExpiredStates();
+    const exp = oauthTickets.get(ticket);
+    if (!exp || Date.now() > exp) return false;
+    oauthTickets.delete(ticket);
+    return true;
+}
+
+function issueOneTimeTwitchAuthUrl() {
+    const redirectUri = getTwitchRedirectUri();
+    if (!redirectUri) return null;
+    pruneExpiredStates();
+    const ticket = crypto.randomBytes(24).toString('hex');
+    oauthTickets.set(ticket, Date.now() + OAUTH_STATE_TTL_MS);
+    const authEndpoint = new URL('/auth/twitch', redirectUri);
+    authEndpoint.searchParams.set('ticket', ticket);
+    return authEndpoint.toString();
 }
 
 function escapeHtml(value) {
@@ -144,8 +168,8 @@ function init(ctx, callbacks = null) {
 
     // Locked Twitch Broadcaster Token Upgrader
     app.get('/auth/twitch', (req, res) => {
-        if (!hasValidOAuthSecret(req.query.key)) {
-            return sendHtmlResponse(res.status(403), 'Forbidden', 'Twitch OAuth endpoint is locked. Set TWITCH_OAUTH_SECRET and supply ?key=.', false);
+        if (!hasValidOAuthSecret(req.query.key) && !consumeOneTimeTicket(req.query.ticket)) {
+            return sendHtmlResponse(res.status(403), 'Forbidden', 'Twitch OAuth endpoint is locked. Run /admin-twitch-auth in Discord or supply ?key= with TWITCH_OAUTH_SECRET.', false);
         }
         const redirectUri = getTwitchRedirectUri();
         if (!redirectUri) {
@@ -220,7 +244,7 @@ function init(ctx, callbacks = null) {
             api.persistEnvTokens(newAccess, newRefresh);
             if (_callbacks?.syncBitsLeaderboard) await _callbacks.syncBitsLeaderboard();
 
-            sendHtmlResponse(res, 'Twitch Token Upgraded!', 'Your Broadcaster Token now includes all follower, subscriber, VIP, moderator, and <b>bits:read</b> scopes and has been saved to .env!', true);
+            sendHtmlResponse(res, 'Twitch Token Upgraded!', 'Your Broadcaster Token now includes all follower, subscriber, VIP, moderator, <b>bits:read</b>, <b>channel:manage:broadcast</b>, and <b>channel:manage:schedule</b> scopes and has been saved to .env!', true);
         } catch (e) {
             console.error('Twitch OAuth Error:', e.response?.data || e.message);
             sendHtmlResponse(res, 'Twitch Auth Error', `Could not exchange code. Make sure ${redirectUri} is added to your OAuth Redirect URLs in the Twitch Developer Console.`, false);
@@ -243,5 +267,6 @@ function startServer() {
 module.exports = {
     init,
     startServer,
+    issueOneTimeTwitchAuthUrl,
     app
 };

@@ -125,6 +125,7 @@ const commands = [
     new SlashCommandBuilder().setName('admin-sync-user').setDescription('Admin: Force sync roles for a specific user.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
         .addUserOption(opt => opt.setName('user').setDescription('The user').setRequired(true)),
     new SlashCommandBuilder().setName('admin-chat-reconnect').setDescription('Admin: Force the bot to reconnect to Twitch Chat.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+    new SlashCommandBuilder().setName('admin-twitch-auth').setDescription('Admin: Get a private 1-click link to upgrade Twitch Broadcaster OAuth scopes.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
     new SlashCommandBuilder().setName('admin-queue-settings').setDescription('Admin: View the current Twitch Queue and Bot settings.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
     new SlashCommandBuilder().setName('sync-schedule').setDescription('Admin: Manually pull the Twitch schedule.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
     new SlashCommandBuilder().setName('sync-auto-toggle').setDescription('Admin: Enable or disable the background schedule auto-sync.')

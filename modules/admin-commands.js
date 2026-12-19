@@ -9,11 +9,13 @@ const {
     TextInputBuilder,
     TextInputStyle,
     ChannelSelectMenuBuilder,
-    ChannelType
+    ChannelType,
+    PermissionFlagsBits
 } = require('discord.js');
-const db    = require('../lib/db');
-const api   = require('../lib/twitch-api');
-const utils = require('../lib/utils');
+const db        = require('../lib/db');
+const api       = require('../lib/twitch-api');
+const utils     = require('../lib/utils');
+const webServer = require('./web-server');
 
 const BUILDER_TTL_MS = 30 * 60 * 1000;
 const FORBIDDEN_AM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -155,6 +157,28 @@ async function handleSlashCommand(interaction) {
             const errStr = typeof e === 'string' ? e : (e.message || 'Unknown error');
             return interaction.editReply(`❌ Failed to reconnect: ${errStr}\n\n*(If it says "Login authentication failed", your Chat Token is dead. Please generate a non-expiring one via twitchapps.com/tmi)*`);
         }
+    }
+
+    if (interaction.commandName === 'admin-twitch-auth') {
+        if (!interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: '❌ Only Administrators can generate a Twitch Broadcaster OAuth link.', flags: MessageFlags.Ephemeral });
+        }
+        const authUrl = webServer.issueOneTimeTwitchAuthUrl();
+        if (!authUrl) {
+            return interaction.reply({ content: '❌ Could not build the OAuth URL. Make sure `DISCORD_OAUTH_REDIRECT` or `TWITCH_OAUTH_REDIRECT` is configured in `.env`.', flags: MessageFlags.Ephemeral });
+        }
+        const row = new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setLabel('🔑 Upgrade Twitch Scopes')
+                .setStyle(ButtonStyle.Link)
+                .setURL(authUrl)
+        );
+        await interaction.reply({
+            content: 'Click below to re-authorize your **Pyranpu** broadcaster token with `channel:manage:broadcast` and `channel:manage:schedule` (plus all existing scopes). This private link expires in **10 minutes** and is single-use. FrogBot0 will save the upgraded token to `.env` automatically!',
+            components: [row],
+            flags: MessageFlags.Ephemeral
+        });
+        return true;
     }
 
     if (interaction.commandName === 'custom-command') {
