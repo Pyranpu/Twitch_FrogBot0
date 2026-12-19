@@ -39,6 +39,8 @@ class Chainable {
         return new Proxy(this, {
             get(target, prop, receiver) {
                 if (prop in target) return target[prop];
+                if (prop === 'setDescription') return (d) => { target.description = d; return receiver; };
+                if (prop === 'setTitle') return (t) => { target.title = t; return receiver; };
                 return () => receiver;
             }
         });
@@ -135,6 +137,7 @@ const scheduleSync = require('../modules/schedule-sync');
 const itemTracking = require('../modules/item-tracking');
 const giveaways = require('../modules/giveaways');
 const adminCommands = require('../modules/admin-commands');
+const profiles = require('../modules/profiles');
 
 test('db: corrupt JSON creates backup, locks writes, retires chests, and never creates repo data/', () => {
     assert.equal(fs.existsSync(path.join(repoRoot, 'data')), false);
@@ -1050,4 +1053,76 @@ test('giveaways & admin-commands (FB-012): guards null member fetch, debounces l
         reply: async (p) => badAmReplies.push(p)
     });
     assert.match(badAmReplies[0].content, /Invalid automessage name/);
+});
+
+test('FB-013: synthetic user_<login> donation stats merge cleanly into numeric Twitch IDs across /profile and /leaderboard', async () => {
+    const origHelixGet = api.helixGet;
+    try {
+        api.helixGet = async (endpoint) => {
+            if (endpoint === 'users') {
+                return { data: { data: [{ id: '90013', login: 'frogdonor', display_name: 'FrogDonor', created_at: '2022-01-01T00:00:00Z' }] } };
+            }
+            return { data: { data: [] } };
+        };
+
+        // Seed numeric Twitch ID + synthetic StreamElements user_<login> bucket
+        db.userMappings.data['disc-donor-1'] = '90013';
+        db.twitchNames.data['disc-donor-1'] = 'frogdonor';
+        db.chatStats.data['90013'] = { username: 'frogdonor', messages: 12, emotesUsed: 4, bits: 100, gifts: 1, badges: { subscriber: '1' } };
+        db.chatStats.data['user_frogdonor'] = { username: 'FrogDonor', messages: 5, emotesUsed: 3, bits: 250, gifts: 2, badges: { vip: '1' } };
+
+        // 1. Direct merge via /profile folds synthetic bucket into 90013 and deletes user_frogdonor
+        profiles.init({ state: { cachedTwitchRoles: { mods: [], vips: [], subs: [], lastUpdated: Date.now() } } });
+        let profileEmbed = null;
+        await profiles.handleSlashCommand({
+            commandName: 'profile',
+            user: { id: 'disc-donor-1', username: 'FrogDonor', displayAvatarURL: () => '' },
+            options: {
+                getUser: () => null,
+                getBoolean: () => false
+            },
+            guild: {
+                members: {
+                    fetch: async () => ({
+                        displayName: 'FrogDonor',
+                        joinedTimestamp: Date.now(),
+                        roles: { cache: new Map() }
+                    })
+                }
+            },
+            deferReply: async () => {},
+            editReply: async (payload) => {
+                profileEmbed = payload.embeds?.[0];
+                return { createMessageComponentCollector: () => ({ on: () => {} }) };
+            }
+        });
+
+        assert.equal(db.chatStats.data['user_frogdonor'], undefined, 'Synthetic user_<login> key must be deleted after merge');
+        assert.equal(db.chatStats.data['90013'].messages, 17);
+        assert.equal(db.chatStats.data['90013'].emotesUsed, 7);
+        assert.equal(db.chatStats.data['90013'].bits, 350);
+        assert.equal(db.chatStats.data['90013'].gifts, 3);
+        assert.ok(profileEmbed, '/profile should return an embed');
+
+        // 2. /leaderboard merges any remaining synthetic user_<login> buckets via mergeAllSyntheticChatStats()
+        db.userMappings.data['disc-donor-2'] = '90014';
+        db.twitchNames.data['disc-donor-2'] = 'pondvip';
+        db.chatStats.data['90014'] = { username: 'pondvip', messages: 10, emotesUsed: 2, bits: 0, gifts: 0 };
+        db.chatStats.data['user_pondvip'] = { username: 'pondvip', messages: 25, emotesUsed: 8, bits: 50, gifts: 0 };
+
+        let lbPayload = null;
+        await profiles.handleSlashCommand({
+            commandName: 'leaderboard',
+            options: { getString: () => 'messages' },
+            reply: async (payload) => { lbPayload = payload; }
+        });
+
+        assert.equal(db.chatStats.data['user_pondvip'], undefined, '/leaderboard must fold synthetic keys');
+        assert.equal(db.chatStats.data['90014'].messages, 35);
+        assert.ok(lbPayload && lbPayload.embeds?.[0], '/leaderboard should return an embed');
+        const lbDesc = lbPayload.embeds[0].data?.description || lbPayload.embeds[0].description || '';
+        assert.match(lbDesc, /<@disc-donor-2>.*35/, 'Merged total (35) should appear on leaderboard');
+    } finally {
+        api.helixGet = origHelixGet;
+    }
 });

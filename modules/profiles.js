@@ -48,6 +48,7 @@ async function handleSlashCommand(interaction) {
         const twitchToDiscord = new Map(Object.entries(db.userMappings.data).map(([dId, tId]) => [tId, dId]));
 
         if (category === 'messages' || category === 'emotes') {
+            utils.mergeAllSyntheticChatStats();
             const isMessages = category === 'messages';
             title = isMessages ? '💬 Top 10 Twitch Chatters' : '🐸 Top 10 Emote Spammers';
             desc = isMessages ? 'Most messages sent in Twitch Chat.' : 'Most emotes dropped in Twitch Chat.';
@@ -156,18 +157,6 @@ async function handleSlashCommand(interaction) {
         const matchedRepKey = REP_ENV_KEYS.find(k => process.env[k] && member.roles.cache.has(process.env[k]));
         const userRep = matchedRepKey ? `<@&${process.env[matchedRepKey]}>` : '`Unranked`';
 
-        let msgs = 0; let bits = 0; let gifts = 0;
-        let rawBadges = {}; let histBadges = {};
-        if (twitchId && db.chatStats.data[twitchId]) {
-            msgs = db.chatStats.data[twitchId].messages || 0;
-            bits = db.chatStats.data[twitchId].bits || 0;
-            gifts = db.chatStats.data[twitchId].gifts || 0;
-            if (db.chatStats.data[twitchId].badges) rawBadges = { ...db.chatStats.data[twitchId].badges };
-            if (db.chatStats.data[twitchId].historicalBadges) histBadges = { ...db.chatStats.data[twitchId].historicalBadges };
-        }
-
-        const mergedBadges = { ...rawBadges, ...histBadges };
-
         let tAvatar = null; let creationDate = 'Unknown'; let followDate = 'Not Following'; let subTierStr = 'None';
         let liveLogin = ''; let liveDisplay = '';
         if (twitchId) {
@@ -199,6 +188,22 @@ async function handleSlashCommand(interaction) {
         }
 
         const twitchLogin = liveLogin || cachedLogin;
+        if (twitchId) {
+            if (cachedLogin) utils.mergeSyntheticChatStats(twitchId, cachedLogin);
+            if (liveLogin && liveLogin !== cachedLogin) utils.mergeSyntheticChatStats(twitchId, liveLogin);
+        }
+
+        let msgs = 0; let bits = 0; let gifts = 0;
+        let rawBadges = {}; let histBadges = {};
+        if (twitchId && db.chatStats.data[twitchId]) {
+            msgs = db.chatStats.data[twitchId].messages || 0;
+            bits = db.chatStats.data[twitchId].bits || 0;
+            gifts = db.chatStats.data[twitchId].gifts || 0;
+            if (db.chatStats.data[twitchId].badges) rawBadges = { ...db.chatStats.data[twitchId].badges };
+            if (db.chatStats.data[twitchId].historicalBadges) histBadges = { ...db.chatStats.data[twitchId].historicalBadges };
+        }
+
+        const mergedBadges = { ...rawBadges, ...histBadges };
         const twitchLinkDisplay = twitchId
             ? (twitchLogin ? `[${liveDisplay || twitchLogin}](https://twitch.tv/${twitchLogin})` : '`Linked (Awaiting Sync)`')
             : '`Not Linked`';

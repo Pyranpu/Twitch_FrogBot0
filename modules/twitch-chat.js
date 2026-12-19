@@ -181,7 +181,16 @@ const handleDonationEvent = (username, reason, tags = {}, { bitsAdded = 0, gifts
             return;
         }
 
-        const donorId = tags?.['user-id'] || Object.keys(db.chatStats.data).find(id => db.chatStats.data[id]?.username === loginName) || null;
+        const mappedDiscordId = Object.keys(db.twitchNames.data || {}).find(dId => db.twitchNames.data[dId]?.toLowerCase() === loginName);
+        const donorId =
+            tags?.['user-id'] ||
+            Object.keys(db.chatStats.data).find(id => !id.startsWith('user_') && db.chatStats.data[id]?.username === loginName) ||
+            (mappedDiscordId ? db.userMappings.data[mappedDiscordId] : null) ||
+            null;
+
+        if (donorId) {
+            utils.mergeSyntheticChatStats(donorId, loginName, false);
+        }
 
         // 1. Update chatStats immediately
         if (donorId || bitsAdded > 0 || giftsAdded > 0 || tags?.badges) {
@@ -553,13 +562,8 @@ function attachChatEventHandlers() {
                 }
 
                 const tempKey = `user_${targetName}`;
-                if (targetId && targetId !== tempKey && db.chatStats.data[tempKey]) {
-                    const realStats = ensureUserStats(targetId, targetName);
-                    realStats.bits = (realStats.bits || 0) + (db.chatStats.data[tempKey].bits || 0);
-                    realStats.gifts = (realStats.gifts || 0) + (db.chatStats.data[tempKey].gifts || 0);
-                    delete db.chatStats.data[tempKey];
+                if (utils.mergeSyntheticChatStats(targetId, targetName)) {
                     chatStatsDirty = false;
-                    db.chatStats.save();
                 }
 
                 const lookupKey = targetId || tempKey;
