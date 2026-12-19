@@ -35,6 +35,7 @@ const scheduleSync    = require('./modules/schedule-sync');
 const profiles        = require('./modules/profiles');
 const giveaways       = require('./modules/giveaways');
 const adminCommands   = require('./modules/admin-commands');
+const categorySetup   = require('./modules/category-setup');
 const backgroundTasks = require('./modules/background-tasks');
 
 // Discord client initialization
@@ -71,6 +72,7 @@ scheduleSync.init(ctx);
 profiles.init(ctx);
 giveaways.init(ctx);
 adminCommands.init(ctx, roles.syncUserRoles);
+categorySetup.init(ctx, { queue, scheduleSync });
 
 webServer.init(ctx, {
     syncUserRoles: roles.syncUserRoles,
@@ -90,7 +92,8 @@ backgroundTasks.init(ctx, {
     autoShareClips: streamMonitor.autoShareClips,
     autoSyncAllRoles: roles.autoSyncAllRoles,
     fetchBroadcasterProfile: twitchChat.fetchBroadcasterProfile,
-    buildAutomessageEmbed: adminCommands.buildAutomessageEmbed
+    buildAutomessageEmbed: adminCommands.buildAutomessageEmbed,
+    setupTwitchCategory: categorySetup.setupTwitchCategory
 });
 
 // Slash command definitions
@@ -159,7 +162,8 @@ const commands = [
     new SlashCommandBuilder().setName('giveaway-resume').setDescription('Mod/Admin: Resume a paused giveaway and extend end time.').addStringOption(opt => opt.setName('message_id').setDescription('Giveaway Message ID').setRequired(true)),
     new SlashCommandBuilder().setName('queue-board').setDescription('Mod/Admin: Post and pin a live auto-updating Discord Queue Board.').addChannelOption(opt => opt.setName('channel').setDescription('Channel to post board in (defaults to current)').setRequired(false)).addChannelOption(opt => opt.setName('voice_channel').setDescription('Optional lobby Voice Channel for Ready-Check badges').setRequired(false)),
     new SlashCommandBuilder().setName('spawn-schedule-board').setDescription('Admin: Post and pin an auto-updating local-timezone schedule card.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('channel').setDescription('Channel to post schedule card in (defaults to current)').setRequired(false)),
-    new SlashCommandBuilder().setName('spawn-notif-menu').setDescription('Admin: Spawn an opt-in Notification Roles dropdown menu.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('channel').setDescription('Channel to spawn menu in (defaults to current)').setRequired(false)).addRoleOption(opt => opt.setName('stream_role').setDescription('Stream live ping role').setRequired(false)).addRoleOption(opt => opt.setName('giveaway_role').setDescription('Giveaway ping role').setRequired(false)).addRoleOption(opt => opt.setName('extra_role').setDescription('Optional extra notification role').setRequired(false))
+    new SlashCommandBuilder().setName('spawn-notif-menu').setDescription('Admin: Spawn an opt-in Notification Roles dropdown menu.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('channel').setDescription('Channel to spawn menu in (defaults to current)').setRequired(false)).addRoleOption(opt => opt.setName('stream_role').setDescription('Stream live ping role').setRequired(false)).addRoleOption(opt => opt.setName('giveaway_role').setDescription('Giveaway ping role').setRequired(false)).addRoleOption(opt => opt.setName('extra_role').setDescription('Optional extra notification role').setRequired(false)),
+    new SlashCommandBuilder().setName('setup-twitch-category').setDescription('Admin: Auto-link Queue Board, Schedule Board, and Queue VC inside the Twitch category.').setDefaultMemberPermissions(PermissionFlagsBits.Administrator).addChannelOption(opt => opt.setName('category').setDescription('Category to scan (defaults to [ Twitch ])').addChannelTypes(ChannelType.GuildCategory).setRequired(false))
 ].map(command => command.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
@@ -191,6 +195,7 @@ client.on('interactionCreate', async interaction => {
             if (await profiles.handleSlashCommand(interaction)) return;
             if (await giveaways.handleSlashCommand(interaction)) return;
             if (await scheduleSync.handleSlashCommand(interaction)) return;
+            if (await categorySetup.handleSlashCommand(interaction)) return;
             if (await queue.handleDiscordInteraction(interaction)) return;
             if (await adminCommands.handleSlashCommand(interaction)) return;
         } else if (interaction.isButton()) {

@@ -1532,3 +1532,97 @@ test('Schedule Board merges manual Discord Scheduled Events and deduplicates Twi
     assert.match(desc, /Discord Movie Night/);
     assert.match(desc, /Theater VC/);
 });
+
+test('Twitch Category Self-Setup (1526317119996821720) auto-links boards idempotently and updates Queue VC', async () => {
+    const categorySetup = require('../modules/category-setup');
+    assert.equal(constants.TWITCH_CATEGORY_ID, '1526317119996821720');
+
+    const sentMsgs = new Map();
+    const editedMsgs = [];
+    let vcName = 'Chests Opened: 13,412';
+    let msgCounter = 1;
+
+    function makeTextChannel(id, name) {
+        return {
+            id,
+            name,
+            type: 0,
+            parentId: '1526317119996821720',
+            messages: {
+                fetch: async (arg) => {
+                    if (typeof arg === 'string') return sentMsgs.get(arg) || null;
+                    return new Map([...sentMsgs.entries()].filter(([, m]) => m.channelId === id));
+                }
+            },
+            send: async (payload) => {
+                const msgId = `msg-${msgCounter++}`;
+                const m = {
+                    id: msgId,
+                    channelId: id,
+                    author: { id: 'bot-1' },
+                    embeds: payload.embeds,
+                    pin: async () => {},
+                    edit: async (p) => { m.embeds = p.embeds; editedMsgs.push(msgId); }
+                };
+                sentMsgs.set(msgId, m);
+                return m;
+            }
+        };
+    }
+
+    const qCh = makeTextChannel('ch-q', 'twitch-queue');
+    const sCh = makeTextChannel('ch-s', 'twitch-schedule');
+    const vcCh = {
+        id: '1567703574518038650',
+        name: vcName,
+        type: 2,
+        parentId: '1526317119996821720',
+        setName: async (n) => { vcName = n; vcCh.name = n; }
+    };
+
+    const mockClient = {
+        user: { id: 'bot-1' },
+        isReady: () => true,
+        channels: { fetch: async (id) => (id === '1567703574518038650' ? vcCh : null) },
+        guilds: {
+            fetch: async () => ({
+                channels: { fetch: async () => new Map([['ch-q', qCh], ['ch-s', sCh], ['1567703574518038650', vcCh]]) },
+                scheduledEvents: { fetch: async () => new Map() }
+            })
+        }
+    };
+    const state = { isStreamLive: false, cachedBroadcasterProfile: { login: 'pyranpu' }, lastScheduleSegments: [] };
+    queue.init({ client: mockClient, state });
+    scheduleSync.init({ client: mockClient, state });
+    categorySetup.init({ client: mockClient, state }, { queue, scheduleSync });
+
+    const prevQBoard = [db.queue.data.boardChannelId, db.queue.data.boardMessageId, db.queue.data.isOpen];
+    const prevSBoard = [db.scheduleConfig.data.boardChannelId, db.scheduleConfig.data.boardMessageId];
+    try {
+        db.queue.data.boardChannelId = null;
+        db.queue.data.boardMessageId = null;
+        db.queue.data.isOpen = false;
+        db.scheduleConfig.data.boardChannelId = null;
+        db.scheduleConfig.data.boardMessageId = null;
+
+        // First run creates and pins both boards and renames VC
+        const first = await categorySetup.setupTwitchCategory('1526317119996821720');
+        assert.equal(first.queueBoard?.action, 'created');
+        assert.equal(first.scheduleBoard?.action, 'created');
+        assert.equal(vcName, '🔴 Queue: CLOSED');
+        assert.equal(sentMsgs.size, 2);
+
+        // Second run updates in place without creating duplicates
+        const second = await categorySetup.setupTwitchCategory('1526317119996821720');
+        assert.equal(second.queueBoard?.action, 'updated');
+        assert.equal(second.scheduleBoard?.action, 'updated');
+        assert.equal(sentMsgs.size, 2);
+        assert.equal(editedMsgs.length, 2);
+    } finally {
+        queue.clearTimers();
+        [db.queue.data.boardChannelId, db.queue.data.boardMessageId, db.queue.data.isOpen] = prevQBoard;
+        [db.scheduleConfig.data.boardChannelId, db.scheduleConfig.data.boardMessageId] = prevSBoard;
+        db.queue.save();
+        db.scheduleConfig.save();
+    }
+});

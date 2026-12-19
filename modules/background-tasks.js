@@ -187,6 +187,10 @@ async function runBackgroundTasks() {
         setInterval(() => runSafe('processQueueAFK', _moduleTasks.processQueueAFK), 5 * 60 * 1000);
     }
 
+    if (_moduleTasks?.setupTwitchCategory) {
+        setTimeout(() => runSafe('setupTwitchCategory', _moduleTasks.setupTwitchCategory), 8000).unref();
+    }
+
     runSafe('runHourlyMaintenance', runHourlyMaintenance);
     setInterval(() => runSafe('runHourlyMaintenance', runHourlyMaintenance), 60 * 60 * 1000);
 }
