@@ -1126,3 +1126,50 @@ test('FB-013: synthetic user_<login> donation stats merge cleanly into numeric T
         api.helixGet = origHelixGet;
     }
 });
+
+test('FB-014: fisherYatesShuffle is unbiased/non-mutating and /admin-queue-settings rejects non-mods', async () => {
+    // 1. fisherYatesShuffle returns a new array without mutating input and produces exact Fisher-Yates permutation
+    const source = ['a', 'b', 'c', 'd'];
+    const rngValues = [0, 0, 0]; // deterministic swaps: i=3<->0, i=2<->0, i=1<->0
+    let idx = 0;
+    const shuffled = queue.fisherYatesShuffle(source, () => rngValues[idx++]);
+    assert.deepEqual(source, ['a', 'b', 'c', 'd'], 'Input array must not be mutated');
+    assert.deepEqual(shuffled, ['b', 'c', 'd', 'a']);
+    assert.equal(new Set(shuffled).size, 4);
+
+    // 2. Non-mod calling /admin-queue-settings must be rejected ephemerally
+    const nonModReplies = [];
+    const handledNonMod = await queue.handleDiscordInteraction({
+        isButton: () => false,
+        isModalSubmit: () => false,
+        isChatInputCommand: () => true,
+        commandName: 'admin-queue-settings',
+        user: { id: 'viewer-1' },
+        member: {
+            roles: { cache: new Map() },
+            permissions: { has: () => false }
+        },
+        reply: async (payload) => { nonModReplies.push(payload); }
+    });
+    assert.equal(handledNonMod, true);
+    assert.equal(nonModReplies.length, 1);
+    assert.match(nonModReplies[0].content, /Administrator or Moderator/);
+
+    // 3. Admin calling /admin-queue-settings succeeds and renders settings payload
+    const adminReplies = [];
+    const handledAdmin = await queue.handleDiscordInteraction({
+        isButton: () => false,
+        isModalSubmit: () => false,
+        isChatInputCommand: () => true,
+        commandName: 'admin-queue-settings',
+        user: { id: 'admin-1' },
+        member: {
+            roles: { cache: new Map() },
+            permissions: { has: () => true }
+        },
+        reply: async (payload) => { adminReplies.push(payload); }
+    });
+    assert.equal(handledAdmin, true);
+    assert.equal(adminReplies.length, 1);
+    assert.ok(Array.isArray(adminReplies[0].embeds) && adminReplies[0].embeds.length === 1);
+});

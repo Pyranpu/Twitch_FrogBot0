@@ -55,6 +55,15 @@ function isQueueMod(interaction) {
     return Boolean(isAdmin || hasModRole);
 }
 
+function fisherYatesShuffle(arr, rng = Math.random) {
+    const copy = arr.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+}
+
 function sortQueue() {
     if (db.queue.data.randomMode || db.queue.data.lobbyMode) {
         db.queue.save();
@@ -688,9 +697,9 @@ async function handleModQueueCommand(trigger, action, subArg, args, channel, isM
         }
         if (drawCount > 100) drawCount = 100;
 
-        const donatorsAndPasses = db.queue.data.list
-            .filter(u => u.score >= 5 || u.isDonator || u.isPass)
-            .sort(() => 0.5 - Math.random());
+        const donatorsAndPasses = fisherYatesShuffle(
+            db.queue.data.list.filter(u => u.score >= 5 || u.isDonator || u.isPass)
+        );
 
         const winners = donatorsAndPasses.slice(0, drawCount);
         const retainedGuaranteed = donatorsAndPasses.slice(drawCount);
@@ -934,6 +943,10 @@ async function handleDiscordInteraction(interaction) {
 
     if (interaction.isChatInputCommand()) {
         if (interaction.commandName === 'admin-queue-settings') {
+            if (!isQueueMod(interaction)) {
+                await interaction.reply({ content: '❌ You must be an Administrator or Moderator.', flags: MessageFlags.Ephemeral });
+                return true;
+            }
             await interaction.reply({ ...buildQueueSettingsPayload(), flags: MessageFlags.Ephemeral });
             return true;
         }
@@ -944,6 +957,7 @@ async function handleDiscordInteraction(interaction) {
 
 module.exports = {
     init,
+    fisherYatesShuffle,
     sortQueue,
     processQueueAFK,
     handleJoin,
