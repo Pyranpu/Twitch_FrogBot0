@@ -1,102 +1,66 @@
 <div align="center">
 
-# 🐸 FrogBot0
+# 🐸 FrogBot0 (v3.0)
 
-**Custom Twitch and Discord community automation bot built around OAuth role syncing, viewer profiles, giveaways, and support tickets.**
+**The custom Twitch and Discord community bot built for the [Pyranpu](https://twitch.tv/pyranpu) stream and Discord server.**
 
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.0.0-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
-[![discord.js](https://img.shields.io/badge/discord.js-v14-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.js.org/)
-[![tmi.js](https://img.shields.io/badge/Twitch-tmi.js-9146FF?style=for-the-badge&logo=twitch&logoColor=white)](https://tmijs.com/)
-[![Express](https://img.shields.io/badge/Express-4.x-000000?style=for-the-badge&logo=express&logoColor=white)](https://expressjs.com/)
-
-[What It Does](#-what-it-does) · [Architecture](#-how-it-works) · [Treasure Hunters Archive](#-fortnite-treasure-hunters-season-archive) · [Configuration Pattern](#-core-configuration-pattern-env) · [Project Layout](#-project-layout)
+[What FrogBot0 Does](#-what-frogbot0-does) · [How Viewers Use It](#-how-viewers-use-it) · [Treasure Hunters Archive](#-fortnite-treasure-hunters-season-archive) · [Why This Repo Is Public](#-why-this-repo-is-public)
 
 </div>
 
-> **Note:** FrogBot0 is built and tailored specifically for one stream and Discord community, with custom branding and commands wired to that setup. This repository is shared as a project overview and architectural reference to inspire you to design and build your own.
+> **Feature Preview Only:** FrogBot0 is built specifically for Pyranpu's Twitch channel and Discord community. It is **not** meant to be installed or self-hosted. This repository is public so community members can see what the bot does, check how their linked roles and perks work, and browse the code for transparency.
 
----
+## ✨ What FrogBot0 Does
 
-## ✨ What It Does
+FrogBot0 connects Twitch chat and Discord so everything stays synced in one place without anyone having to juggle separate bots or manual updates.
 
-| System | How It Works |
+| Feature | What It Means for Viewers |
 | :--- | :--- |
-| **OAuth Role & Nickname Sync** | A lightweight Discord OAuth callback verifies a user's linked Twitch connection and automatically syncs Subscriber, VIP, Follower, Moderator, and server nickname state. |
-| **Go-Live & Schedule Sync** | Polls the Twitch Helix API to post live stream announcements with thumbnail previews, updates them once the stream ends, and keeps Discord Scheduled Events aligned with the Twitch schedule. |
-| **Viewer Profiles & Leaderboards** | Tracks Twitch chat, Discord messages, emote usage, cheers/bits, gift subs, and collectible badges across `/profile`, `/profile-color`, and `/leaderboard`. |
-| **Queue, Giveaways & Tickets** | Runs viewer match queues, weighted giveaways with rerolls (`/giveaway-start`, `/giveaway-reroll`), and private support ticket channels with saved transcripts. |
-| **Automessages & Custom Commands** | Supports admin-configured repeating Discord embeds (`/automessage`), custom text triggers, and Twitch chat commands. |
+| **Local-Time Schedule & Community Game Poll** | Displays every upcoming Twitch stream and Discord event in your own local timezone inside `#twitch-schedule`. Right underneath, viewers can pitch ideas for Variety Chill Game Streams (up to 5 games per poll, 1 submission per person) and vote live. The leading game syncs straight to the Twitch schedule, and the poll resets automatically after each Variety stream for the next one. |
+| **Interactive Viewer Queue** | Join, leave, and check your spot in line from either Twitch chat (`!join`, `!pos`) or buttons in `#twitch-queue`. Includes Voice Ready-Check badges, Discord DM alerts when it is your turn, Sprite Skip Pass boosts (`!usepass`), and a live `🟢 Queue: OPEN` / `🔴 Queue: CLOSED` voice channel indicator that works for off-stream queues too. |
+| **Linked-Twitch Giveaways & Live Odds** | Verifies linked Twitch accounts automatically and includes a **My Odds** button so you can see your exact entry multiplier (`2x` Follower, `3x` Subscriber/Founder, `4x` VIP/Mod) before the draw. |
+| **Automatic Role & Nickname Sync** | Links your Twitch and Discord accounts 1-to-1 so Follower, Subscriber, Founder, VIP, Moderator, and Donator roles stay up to date automatically, with a 1-click **Sync My Roles** button in `#twitch-role-perks`. |
+| **Viewer Profiles & Leaderboards** | Tracks your Twitch and Discord chat messages, emotes, giveaway wins, cheers/bits, gifted subs, and collectible badges across `/profile`, `!profile`, and `/leaderboard` (plus custom `/profile-color` accents for Subs and VIPs). |
+| **Clips, Pings & Support Tickets** | Auto-shares trending Twitch clips and highlights, manages self-serve ping roles in `#twitch-roles`, and runs private support tickets with saved transcripts if you ever need manual linking or help from mods. |
 
----
+## 🕹️ How Viewers Use It
 
-## 🔀 How It Works
-
-```mermaid
-flowchart LR
-    T["Twitch\n(Chat via tmi.js + Helix API)"] <-->|Events, Chat, OAuth| B["FrogBot0\n(Node.js + Express + JSON Store)"]
-    B <-->|Slash Commands, Embeds, VC Sync| D["Discord\n(discord.js v14)"]
-```
-
----
+- **Link your account once:** Run `/link` in Discord (or open a manual **"🔗 Link Twitch Account"** ticket if you prefer skipping OAuth) so your Twitch roles, giveaway multipliers, and queue DM alerts all connect automatically.
+- **Vote on Variety streams:** Browse Joan's Steam library and discuss picks in `Monday Game Suggestions`, then head to `#twitch-schedule` to submit a game or vote on the live 5-game poll.
+- **Hop into games or sprite queues:** Watch the live Queue Status voice channel to see when the queue is open, then jump in from `#twitch-queue` or Twitch chat (`!join`).
+- **Check your stats anytime:** Use `/profile` in Discord or `!profile` in Twitch chat to view your Frog Pond card and unlocked badges.
 
 ## 🏆 Fortnite Treasure Hunters Season Archive
 
-Thanks for the **Fortnite Treasure Hunters** season — unfortunately we did not get the token or any skin; our event drop was **Golden Captain X**.
+Thanks for the **Fortnite Treasure Hunters** season! Unfortunately we did not get the token or any skin; our event drop was **Golden Captain X**.
 
 - **Final Chest Counter:** **13,412** Chests Opened (`9.2936%` Luck at `1/137,500`)
 - **Season Stats (`pyranpu`):** Level **331** • **790** Matches • **228** Wins (`28.9%` Win Rate) • **1,244** Kills (`2.21` K/D) • **139h 20m** Play Time (`10m 34s` Avg Match)
-- **Playtime Breakdown:** Desktop **4d 1h 15m** (`FortniteClient-Win64-Shipping`, last 30 days) + Mobile **19h 28m** (Nov 6 – Nov 23)
+- **Playtime Breakdown:** Desktop **4d 1h 15m** (`FortniteClient-Win64-Shipping`, last 30 days) + Mobile **19h 28m** (Nov 6 - Nov 23)
 
 <details>
-<summary>📸 Moment in History — End-of-Season Stats (4 Figures)</summary>
+<summary>📸 Moment in History - End-of-Season Stats (4 Figures)</summary>
 
 | Figure | Snapshot |
 | :--- | :--- |
 | **Season Card** (`Level 331` / `228 Wins` / `139h 20m`) | ![Chapter 7 Season Treasure Hunters Stats](archive/chest-counter/assets/season-stats.png) |
 | **Final OBS Counter** (`13,412` Chests / `9.2936%` Luck) | ![Final OBS Chest Counter](archive/chest-counter/assets/final-counter.png) |
 | **Desktop Usage** (`4d 1h 15m` over 30 days) | ![Desktop Usage Time](archive/chest-counter/assets/usage-desktop.png) |
-| **Mobile Usage** (`19h 28m`, Nov 6 – Nov 23) | ![Mobile Usage Time](archive/chest-counter/assets/usage-mobile.png) |
+| **Mobile Usage** (`19h 28m`, Nov 6 - Nov 23) | ![Mobile Usage Time](archive/chest-counter/assets/usage-mobile.png) |
 
 </details>
 
-*(Active chest tracking has been retired; the archived OBS overlay, hotkey script, and module remain preserved in [`archive/chest-counter/`](archive/chest-counter/).)*
+*(Active chest tracking has been retired, and the old Chests Opened voice channel now serves as the live Queue Status indicator. The archived overlay and season assets remain preserved in [`archive/chest-counter/`](archive/chest-counter/).)*
 
----
+## 🔍 Why This Repo Is Public
 
-## ⚙️ Core Configuration Pattern (`.env`)
+This repository is shared purely for **community transparency** (so anyone linking their Twitch account can verify what FrogBot0 reads and stores) and as an **open feature preview**.
 
-If you are building your own Twitch + Discord integration bot, these are the environment variables needed to connect both platforms and OAuth callbacks:
+<details>
+<summary>🛠️ Behind the Scenes (For Curious Developers)</summary>
 
-```env
-DISCORD_TOKEN=your_discord_bot_token
-DISCORD_CLIENT_ID=your_discord_application_id
-DISCORD_CLIENT_SECRET=your_discord_client_secret
-DISCORD_GUILD_ID=your_discord_server_id
-DISCORD_OAUTH_REDIRECT=https://your-domain.example/auth/discord/callback
+- Built with **Node.js**, **discord.js v14**, **tmi.js**, **Express**, and the **Twitch Helix API**.
+- Uses local JSON persistence (no external database required) and runs with automated `node --test` checks.
+- Organized into `bot.js`, `lib/` (Twitch API and storage helpers), `modules/` (feature handlers), `test/`, and `archive/chest-counter/`.
 
-TWITCH_CLIENT_ID=your_twitch_client_id
-TWITCH_CLIENT_SECRET=your_twitch_client_secret
-TWITCH_BROADCASTER_ID=your_twitch_broadcaster_id
-TWITCH_BOT_USERNAME=your_twitch_bot_login
-TWITCH_BOT_CHAT_TOKEN=oauth:your_twitch_chat_token
-TWITCH_REFRESH_TOKEN=your_twitch_refresh_token
-TWITCH_BROADCASTER_ACCESS_TOKEN=your_twitch_access_token
-
-# Optional: enables locked broadcaster token upgrade flow at /auth/twitch?key=...
-TWITCH_OAUTH_SECRET=choose_a_long_random_secret
-CHANNEL_TWITCH_LOGS=optional_discord_channel_id
-```
-
----
-
-## 📁 Project Layout
-
-```text
-Twitch_FrogBot0/
-├── bot.js                      # Entry point, slash command registration, Discord client events
-├── lib/                        # Shared constants, JSON store persistence, Twitch Helix API, helpers
-├── modules/                    # Feature handlers (giveaways, profiles, queue, roles, tickets, web server)
-├── archive/chest-counter/      # Retired chest counter overlay, hotkey script, module, and season assets
-├── test/                       # Self-check unit tests (node --test)
-└── package.json                # Node.js >=20 dependencies, syntax check, and test script
-```
+</details>
