@@ -267,13 +267,28 @@ client.on('guildMemberUpdate', async (oldMember, newMember) => {
     await roles.handleGuildMemberUpdate(oldMember, newMember);
 });
 
-function handleShutdown() {
+let isShuttingDown = false;
+async function handleShutdown() {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
     if (discordMsgSaveTimer) {
         clearTimeout(discordMsgSaveTimer);
         discordMsgSaveTimer = null;
         try { db.userProfiles.save(); } catch (e) { console.error('Shutdown profile save failed:', e.message); }
     }
     try { twitchChat.flushChatStats(); } catch (e) { console.error('Shutdown chatStats save failed:', e.message); }
+
+    if (ctx.state.twitchChatClient && typeof ctx.state.twitchChatClient.disconnect === 'function') {
+        try {
+            await Promise.race([
+                ctx.state.twitchChatClient.disconnect(),
+                new Promise(resolve => setTimeout(resolve, 2000).unref())
+            ]);
+        } catch (e) { console.error('Shutdown Twitch disconnect failed:', e.message); }
+    }
+
+    try { client.destroy(); } catch (e) { console.error('Shutdown Discord destroy failed:', e.message); }
     process.exit(0);
 }
 

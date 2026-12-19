@@ -1173,3 +1173,43 @@ test('FB-014: fisherYatesShuffle is unbiased/non-mutating and /admin-queue-setti
     assert.equal(adminReplies.length, 1);
     assert.ok(Array.isArray(adminReplies[0].embeds) && adminReplies[0].embeds.length === 1);
 });
+
+test('FB-015: auto-response cooldowns stay in memory without disk writes and logTwitchAction clamps to 2000 chars', async () => {
+    // 1. Auto-response cooldown runs in memory without calling db.autoResponses.save()
+    const origSave = db.autoResponses.save.bind(db.autoResponses);
+    let saveCalls = 0;
+    db.autoResponses.save = () => { saveCalls++; };
+    db.autoResponses.data['ribbitcheck'] = { response: 'Ribbit {user}!', exact: false };
+    try {
+        const replies = [];
+        utils.processCrossPlatformAutoResponses('ribbitcheck', 'viewer1', true, (r) => replies.push(r));
+        utils.processCrossPlatformAutoResponses('ribbitcheck', 'viewer2', true, (r) => replies.push(r));
+        assert.equal(replies.length, 1, 'Second trigger within 15s must be suppressed by in-memory cooldown');
+        assert.equal(replies[0], 'Ribbit @viewer1!');
+        assert.equal(saveCalls, 0, 'Cooldown tracking must not write auto_responses.json to disk');
+    } finally {
+        db.autoResponses.save = origSave;
+        delete db.autoResponses.data['ribbitcheck'];
+    }
+
+    // 2. logTwitchAction clamps output to <= 2000 characters
+    const origTwitchLogs = process.env.CHANNEL_TWITCH_LOGS;
+    process.env.CHANNEL_TWITCH_LOGS = 'ch-twitch-logs';
+    const sentMessages = [];
+    utils.init({
+        channels: {
+            fetch: async () => ({
+                send: async (msg) => { sentMessages.push(msg); }
+            })
+        }
+    });
+    try {
+        await utils.logTwitchAction('x'.repeat(2500));
+        assert.equal(sentMessages.length, 1);
+        assert.equal(sentMessages[0].length, 2000);
+        assert.ok(sentMessages[0].endsWith('...'));
+    } finally {
+        if (origTwitchLogs === undefined) delete process.env.CHANNEL_TWITCH_LOGS;
+        else process.env.CHANNEL_TWITCH_LOGS = origTwitchLogs;
+    }
+});
