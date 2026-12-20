@@ -179,7 +179,7 @@ const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
 // Discord client lifecycle events
 client.once('clientReady', async () => {
     console.log(`🤖 Logged in as ${client.user.tag}!`);
-    await utils.logToDiscord('🟢 **Bot Online:** Modular architecture initialized and running.');
+    await utils.logToDiscord('\n```ansi\n\u001b[1;32mBot Online: Modular architecture initialized and running.\u001b[0m\n```');
     try {
         await rest.put(Routes.applicationCommands(process.env.DISCORD_CLIENT_ID), { body: [] });
         await rest.put(

@@ -1482,12 +1482,14 @@ test('Queue Status VC (1567703574518038650) & Stream Live Sync toggle', async ()
         await queue.handleStreamLiveStatusChange(false, true);
         assert.equal(db.queue.data.isOpen, true);
 
-        // 5. Queue board embed shows obvious OPEN/CLOSED title and Stream status
+        // 5. Queue board embed shows obvious OPEN/CLOSED title, ANSI status banner, and Stream status
         const openEmbed = await queue.buildQueueBoardEmbed(null);
         assert.match(openEmbed.data?.title || openEmbed.title || '', /QUEUE OPEN/);
+        assert.match(openEmbed.data?.description || openEmbed.description || '', /```ansi[\s\S]*\u001b\[1;32mQUEUE OPEN/);
         db.queue.data.isOpen = false;
         const closedEmbed = await queue.buildQueueBoardEmbed(null);
         assert.match(closedEmbed.data?.title || closedEmbed.title || '', /QUEUE CLOSED/);
+        assert.match(closedEmbed.data?.description || closedEmbed.description || '', /```ansi[\s\S]*\u001b\[1;31mQUEUE CLOSED/);
     } finally {
         queue.clearTimers();
         db.queue.data.isOpen = prevOpen;

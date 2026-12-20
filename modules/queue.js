@@ -192,14 +192,18 @@ async function buildQueueBoardEmbed(guild) {
         ? (await Promise.all(q.lastDrawn.map(async name => `${name}${await getVoiceReadyBadge(name, guild)}`))).join('\n')
         : null;
 
+    const statusBanner = q.isOpen
+        ? '```ansi\n\u001b[1;32mQUEUE OPEN - Type !join in Twitch chat or click Join Queue below!\u001b[0m\n```'
+        : '```ansi\n\u001b[1;31mQUEUE CLOSED - Check back when the next session opens.\u001b[0m\n```';
+
     const emptyText = q.isOpen
-        ? '*Queue is **OPEN** and currently empty. Type `!join` in Twitch chat!*'
-        : '*Queue is currently **CLOSED**.*';
+        ? '*Queue is currently empty. Be the first in line!*'
+        : '*No players currently queued.*';
 
     const embed = new EmbedBuilder()
-        .setColor(q.isOpen ? '#2ecc71' : '#e74c3c')
+        .setColor(q.isOpen ? '#a8d64d' : '#e74c3c')
         .setTitle(q.isOpen ? '🟢 QUEUE OPEN • Live Viewer Queue' : '🔴 QUEUE CLOSED • Live Viewer Queue')
-        .setDescription(lines.length > 0 ? lines.join('\n') : emptyText)
+        .setDescription(`${statusBanner}\n${lines.length > 0 ? lines.join('\n') : emptyText}`)
         .addFields(
             { name: 'Status', value: q.isOpen ? '🟢 **OPEN**' : '🔴 **CLOSED**', inline: true },
             { name: 'Waiting', value: `${list.length} player(s)`, inline: true },
